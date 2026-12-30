@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::{TryFrom, TryInto};
+use std::fmt::Display;
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
@@ -13,19 +14,22 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use byteorder::{ByteOrder, LE};
+use byteorder::{ByteOrder, ReadBytesExt, LE};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use itertools::Itertools;
 use oneshot::RecvTimeoutError;
 
-use crate::errors::{ads_error, ErrContext};
+use crate::errors::{ExpectOk, ExpectSome};
 use crate::notif;
 use crate::{AmsAddr, AmsNetId, Error, Result};
 
 use zerocopy::byteorder::little_endian::{U16, U32};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-type PendingMap = Arc<Mutex<BTreeMap<u32, oneshot::Sender<Result<(AdsHeader, Vec<u8>)>>>>>;
+/// Identifies an ADS request and its matching reply.
+pub type InvokeId = u32;
+
+type PendingMap = Arc<Mutex<BTreeMap<InvokeId, oneshot::Sender<Result<(AdsHeader, Vec<u8>)>>>>>;
 
 /// An ADS protocol command.
 // https://infosys.beckhoff.com/content/1033/tc3_ads_intro/115847307.html?id=7738940192708835096
@@ -75,6 +79,43 @@ impl Command {
 pub(crate) const AMS_TCP_HEADER_SIZE: usize = 6;
 pub(crate) const AMS_HEADER_SIZE: usize = 32;
 pub(crate) const ADS_HEADER_SIZE: usize = AMS_TCP_HEADER_SIZE + AMS_HEADER_SIZE; // including AMS/TCP header
+
+fn sum_lengths(mut lengths: impl Iterator<Item = usize>) -> Result<usize> {
+    lengths
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| Error::other("encoding request", "combined buffer length exceeds usize"))
+}
+
+fn encode_u32(context: &str, value: impl Copy + Display + TryInto<u32>) -> Result<U32> {
+    value.try_into().map(U32::new).map_err(|_| {
+        let detail = format!("{value} exceeds the 32-bit limit of {}", u32::MAX);
+        Error::other(context, detail)
+    })
+}
+
+fn check_read_length(
+    context: &str, id: InvokeId, reply_len: usize, reported: U32, capacity: usize,
+) -> Result<usize> {
+    // communicate guarantees that the first buffer (the length field) was filled.
+    let received = reply_len - size_of::<U32>();
+    let len = reported.get() as usize;
+
+    if len > capacity || len != received {
+        let detail = format!("reported {len} bytes, received {received} for a {capacity}-byte buffer");
+        return Err(Error::reply(context, detail, Some(id)));
+    }
+
+    Ok(len)
+}
+
+fn check_length(context: &str, id: InvokeId, received: usize, expected: usize) -> Result<()> {
+    if received != expected {
+        let detail = format!("expected {expected} bytes, received {received}");
+        return Err(Error::reply(context, detail, Some(id)));
+    }
+
+    Ok(())
+}
 
 /// Holds the different timeouts that will be used by the Client.
 /// None means no timeout in every case.
@@ -210,26 +251,31 @@ impl Client {
         // connect_timeout wants a single SocketAddr.
         let addr = addr
             .to_socket_addrs()
-            .ctx("converting address to SocketAddr")?
+            .map_err(|e| Error::io("converting address to SocketAddr", e))?
             .next()
-            .ok_or(Error::Other("no destination address could be resolved"))?;
+            .ok_or_else(|| Error::other("resolving destination address", "no addresses returned"))?;
 
         let mut socket = if let Some(timeout) = timeouts.connect {
             TcpStream::connect_timeout(&addr, timeout)
-                .ctx("establishing connetion to remote ADS router (with timeout)")?
+                .map_err(|e| Error::io("establishing connection to remote ADS router (with timeout)", e))?
         } else {
-            TcpStream::connect(addr).ctx("establishing connection to remote ADS router")?
+            TcpStream::connect(addr)
+                .map_err(|e| Error::io("establishing connection to remote ADS router", e))?
         };
 
         // Disable Nagle to ensure small requests are sent promptly; we're
         // playing ping-pong with request reply, so no pipelining.
-        socket.set_nodelay(true).ctx("setting client socket NODELAY")?;
+        socket
+            .set_nodelay(true)
+            .map_err(|e| Error::io("setting client socket NODELAY", e))?;
+
         socket
             .set_write_timeout(timeouts.write)
-            .ctx("setting client socket write timeout")?;
+            .map_err(|e| Error::io("setting client socket write timeout", e))?;
+
         socket
             .set_read_timeout(timeouts.read)
-            .ctx("setting client socket read timeout")?;
+            .map_err(|e| Error::io("setting client socket read timeout", e))?;
 
         // Determine our source AMS address.  If it's not specified, try to use
         // the socket's local IPv4 address, if it's IPv6 (not sure if Beckhoff
@@ -241,8 +287,13 @@ impl Client {
         let mut source_port_opened = false;
         let source = match source {
             Source::Addr(id) => id,
+
             Source::Auto => {
-                let my_addr = socket.local_addr().ctx("getting local socket address")?.ip();
+                let my_addr = socket
+                    .local_addr()
+                    .map_err(|e| Error::io("getting local socket address", e))?
+                    .ip();
+
                 if let IpAddr::V4(ip) = my_addr {
                     let [a, b, c, d] = ip.octets();
                     // use some random ephemeral port
@@ -251,16 +302,28 @@ impl Client {
                     AmsAddr::new(AmsNetId::new(127, 0, 0, 1, 1, 1), 58913)
                 }
             }
+
             Source::Request => {
                 let request_port_msg = [0, 16, 2, 0, 0, 0, 0, 0];
                 let mut reply = [0; 14];
-                socket.write_all(&request_port_msg).ctx("requesting port from router")?;
-                socket.read_exact(&mut reply).ctx("requesting port from router")?;
+
+                socket
+                    .write_all(&request_port_msg)
+                    .map_err(|e| Error::io("requesting port from router", e))?;
+
+                socket
+                    .read_exact(&mut reply)
+                    .map_err(|e| Error::io("requesting port from router", e))?;
+
                 if reply[..6] != [0, 16, 8, 0, 0, 0] {
-                    return Err(Error::Reply("requesting port", "unexpected reply header", 0));
+                    return Err(Error::reply("requesting port", "unexpected reply header", None));
                 }
+
+                let netid = AmsNetId::from_slice(&reply[6..12])
+                    .expect_some("decoding router NetID", "expected a six-byte NetID")?;
+
                 source_port_opened = true;
-                AmsAddr::new(AmsNetId::from_slice(&reply[6..12]).expect("size"), LE::read_u16(&reply[12..14]))
+                AmsAddr::new(netid, LE::read_u16(&reply[12..14]))
             }
         };
 
@@ -317,27 +380,25 @@ impl Client {
         Device { client: self, addr }
     }
 
-    /// Low-level function to execute an ADS command.
+    /// Execute an ADS command and return the invoke ID and reply length in bytes.
     ///
-    /// Writes a data from a number of input buffers, and returns data in a
-    /// number of output buffers.  The latter might not be filled completely;
-    /// the return value specifies the number of total valid bytes.  It is up to
-    /// the caller to determine what this means in terms of the passed buffers.
+    /// The reply data after the ADS result code fills the output buffers in order.
+    /// The first buffer must fit entirely in the reply. The returned length includes
+    /// any data beyond the supplied buffers, or is zero if no buffers were supplied.
     pub fn communicate(
         &self, cmd: Command, target: AmsAddr, payload_bufs: &[&[u8]], result_bufs: &mut [&mut [u8]],
-    ) -> Result<usize> {
-        // Increase the invoke ID.  We could also generate a random u32, but
-        // this way the sequence of packets can be tracked.
+    ) -> Result<(InvokeId, usize)> {
         let dispatched_invoke_id = self.invoke_id.fetch_add(1, Ordering::Relaxed);
 
-        // The data we send is the sum of all data_in buffers.
-        let payload_len = payload_bufs.iter().map(|v| v.len()).sum::<usize>();
+        let lengths = payload_bufs.iter().map(|buf| buf.len());
+        let packet_len = sum_lengths(std::iter::once(ADS_HEADER_SIZE).chain(lengths))?;
+        let ads_data_len = packet_len - AMS_TCP_HEADER_SIZE;
+        let payload_len = packet_len - ADS_HEADER_SIZE;
 
         // Create outgoing header.
-        let ads_data_len = AMS_HEADER_SIZE + payload_len;
         let header = AdsHeader {
             ams_cmd: 0, // send command
-            length: U32::new(ads_data_len.try_into()?),
+            length: encode_u32("encoding AMS packet length", ads_data_len)?,
             dest_netid: target.netid(),
             dest_port: U16::new(target.port()),
             src_netid: self.source.netid(),
@@ -349,8 +410,7 @@ impl Client {
             invoke_id: U32::new(dispatched_invoke_id),
         };
 
-        let mut request_buf = Vec::with_capacity(header.length.get() as usize + payload_len);
-
+        let mut request_buf = Vec::with_capacity(packet_len);
         request_buf.extend_from_slice(header.as_bytes());
 
         // Collect the outgoing data.  Note, allocating a Vec and calling
@@ -368,7 +428,7 @@ impl Client {
             .lock()
             .expect("panicked during socket write")
             .write_all(&request_buf)
-            .ctx("dispatching assembled command payload")?;
+            .map_err(|e| Error::io("dispatching assembled command payload", e))?;
 
         let (resp_header, resp_buf) = match self.read_timeout {
             Some(timeout) => match resp_rx.recv_timeout(timeout) {
@@ -381,17 +441,18 @@ impl Client {
 
                 Err(RecvTimeoutError::Disconnected) => {
                     self.discard_pending_request(&dispatched_invoke_id);
-                    return Err(Error::IoSync(
+                    return Err(Error::other(
                         "waiting for response to dispatched request",
-                        "response channel was closed",
-                        dispatched_invoke_id,
+                        format!("response channel closed for invoke id {dispatched_invoke_id}"),
                     ));
                 }
 
                 Err(RecvTimeoutError::Timeout) => {
                     self.discard_pending_request(&dispatched_invoke_id);
-                    return Err(std::io::ErrorKind::TimedOut.into())
-                        .ctx("waiting for response to dispatched request");
+                    return Err(Error::io(
+                        "waiting for response to dispatched request",
+                        std::io::ErrorKind::TimedOut.into(),
+                    ));
                 }
             },
 
@@ -405,10 +466,10 @@ impl Client {
 
                 Err(_) => {
                     self.discard_pending_request(&dispatched_invoke_id);
-                    return Err(Error::IoSync(
+                    return Err(Error::reply(
                         "waiting for response to dispatched request",
-                        "response channel was closed",
-                        dispatched_invoke_id,
+                        "response channel closed",
+                        Some(dispatched_invoke_id),
                     ));
                 }
             },
@@ -417,59 +478,66 @@ impl Client {
         // Validate the incoming reply. The reader thread already made sure that
         // it is consistent and addressed to us.
 
+        let invoke_id = resp_header.invoke_id.get();
+
         // The source netid/port must match what we sent.
         if (resp_header.src_netid, resp_header.src_port.get()) != (target.netid(), target.port()) {
-            return Err(Error::Reply(cmd.action(), "response wasn't from commanded target", 0));
+            return Err(Error::reply(
+                cmd.action(),
+                "response wasn't from commanded target",
+                Some(invoke_id),
+            ));
         }
 
         // Command must match.
         if resp_header.command != cmd as u16 {
-            return Err(Error::Reply(cmd.action(), "unexpected command", resp_header.command.into()));
+            let detail = format!("unexpected command {}", resp_header.command);
+            return Err(Error::reply(cmd.action(), detail, Some(invoke_id)));
         }
 
         // State flags must be "4 | 1".
         if resp_header.state_flags != 5 {
-            return Err(Error::Reply(
-                cmd.action(),
-                "unexpected state flags",
-                resp_header.state_flags.into(),
-            ));
+            let detail = format!("unexpected state flags {}", resp_header.state_flags);
+            return Err(Error::reply(cmd.action(), detail, Some(invoke_id)));
         }
 
         // Invoke ID must match what we sent.
-        if resp_header.invoke_id != dispatched_invoke_id {
-            return Err(Error::Reply(cmd.action(), "unexpected invoke ID", resp_header.invoke_id.get()));
+        if invoke_id != dispatched_invoke_id {
+            return Err(Error::reply(cmd.action(), "unexpected invoke ID", Some(invoke_id)));
         }
 
         // Check error code in AMS header.
         if resp_header.error_code != 0 {
-            return ads_error(cmd.action(), resp_header.error_code.get());
+            return Err(Error::ads(cmd.action(), resp_header.error_code.get()));
         }
 
-        let result = LE::read_u32(&resp_buf[..4]);
+        let mut resp_buf = resp_buf.as_slice();
+        let result = resp_buf
+            .read_u32::<LE>()
+            .map_err(|_| Error::reply(cmd.action(), "missing ADS result code", Some(invoke_id)))?;
 
         // Check result field in payload, only relevant if error_code == 0.
         if result != 0 {
-            return ads_error(cmd.action(), result);
+            return Err(Error::ads(cmd.action(), result));
         }
 
         // If we don't want return data, we're done.
         if result_bufs.is_empty() {
-            return Ok(0);
+            return Ok((invoke_id, 0));
         }
 
-        // Check returned length, it needs to fill at least the first data_out
-        // buffer. This also ensures that we had a result field.
-        if resp_buf.len() < result_bufs[0].len() + 4 {
-            return Err(Error::Reply(cmd.action(), "got less data than expected", resp_buf.len() as u32));
-        }
+        if resp_buf.len() < result_bufs[0].len() {
+            let detail =
+                format!("expected at least {} bytes, received {}", result_bufs[0].len(), resp_buf.len());
 
-        let resp_buf = &resp_buf[4..];
+            return Err(Error::reply(cmd.action(), detail, Some(invoke_id)));
+        }
 
         // Distribute the data into the user output buffers, up to the returned
         // data length.
         let mut taken = 0;
         let mut rest_len = resp_buf.len();
+
         for buf in result_bufs {
             let n = buf.len().min(rest_len);
             let b = &resp_buf[taken..][..n];
@@ -481,15 +549,14 @@ impl Client {
             }
         }
 
-        // Return either the error or the length of data.
-        Ok(resp_buf.len())
+        Ok((invoke_id, resp_buf.len()))
     }
 
-    fn insert_pending_request(&self, id: u32, tx: oneshot::Sender<Result<(AdsHeader, Vec<u8>)>>) {
+    fn insert_pending_request(&self, id: InvokeId, tx: oneshot::Sender<Result<(AdsHeader, Vec<u8>)>>) {
         self.pending.lock().expect("pending command map lock poisoned").insert(id, tx);
     }
 
-    fn discard_pending_request(&self, id: &u32) {
+    fn discard_pending_request(&self, id: &InvokeId) {
         self.pending.lock().expect("pending command map lock poisoned").remove_entry(id);
     }
 }
@@ -520,10 +587,9 @@ impl ClientReceiver {
                         let err = if let Err(e) = &result {
                             Err(e.clone())
                         } else {
-                            Err(Error::Reply(
+                            Err(Error::other(
                                 "handling clean shutdown",
-                                "pending request at client shutdown",
-                                0,
+                                format!("request with invoke id {key} still pending"),
                             ))
                         };
 
@@ -549,65 +615,65 @@ impl ClientReceiver {
         loop {
             let mut ads_header_buf = [0u8; ADS_HEADER_SIZE];
 
-            socket_rx.read_exact(&mut ads_header_buf[..6]).ctx("receiving AMS/TCP header")?;
+            socket_rx
+                .read_exact(&mut ads_header_buf[..6])
+                .map_err(|e| Error::io("receiving AMS/TCP header", e))?;
 
             let packet_len = LE::read_u32(&ads_header_buf[2..6]);
 
-            let ads_header = match packet_len {
-                0..=31 => {
-                    let mut discard = [0u8; 31];
+            let command = LE::read_u16(&ads_header_buf);
+            if matches!(command, 1 | 4096..=4098) {
+                // Router control messages have no AMS header.
+                let mut control = socket_rx.take(u64::from(packet_len));
+                std::io::copy(&mut control, &mut std::io::sink())
+                    .map_err(|e| Error::io("receiving AMS control payload", e))?;
 
-                    socket_rx
-                        .read_exact(&mut discard[..packet_len as usize])
-                        .ctx("discarding bad data")?;
+                continue;
+            }
 
-                    continue;
-                }
+            if packet_len < AMS_HEADER_SIZE as u32 {
+                // short frame: discard it and keep reading.
+                let mut discard = [0u8; 31];
 
-                _ => {
-                    socket_rx.read_exact(&mut ads_header_buf[6..]).ctx("receiving AMS header")?;
+                socket_rx
+                    .read_exact(&mut discard[..packet_len as usize])
+                    .map_err(|e| Error::io("discarding short frame", e))?;
 
-                    AdsHeader::read_from_bytes(&ads_header_buf[..ADS_HEADER_SIZE])
-                        .map_err(|_| std::io::ErrorKind::InvalidData.into())
-                        .ctx("decoding AMS header")?
-                }
-            };
+                continue;
+            }
 
+            socket_rx
+                .read_exact(&mut ads_header_buf[AMS_TCP_HEADER_SIZE..])
+                .map_err(|e| Error::io("receiving AMS header", e))?;
+
+            let ads_header = AdsHeader::read_from_bytes(&ads_header_buf).expect_ok("decoding AMS header")?;
             let payload_len = ads_header.data_length.get();
+            let invoke_id = ads_header.invoke_id.get();
 
-            let mut payload_buf = vec![0u8; payload_len as usize];
-
-            socket_rx.read_exact(&mut payload_buf).ctx("receiving Ads data payload")?;
-
-            // Reserved bytes should be well-known
-            // Anything else might be invalid data
-            match LE::read_u16(ads_header_buf.as_slice()) {
-                0 => (),
-                1 | 4096..=4098 => continue,
-                unknown => {
-                    return Err(Error::Reply(
-                        "interpreting received AMS packet",
-                        "invalid packet",
-                        unknown as _,
-                    ))
-                }
+            if command != 0 {
+                let detail = format!("invalid AMS/TCP command {command}");
+                return Err(Error::reply("interpreting received AMS packet", detail, Some(invoke_id)));
             }
 
             // If the header length fields aren't self-consistent, abort the connection.
             if payload_len != packet_len - AMS_HEADER_SIZE as u32 {
-                return Err(Error::Reply(
+                return Err(Error::reply(
                     "interpreting received AMS packet",
                     "AMS/TCP header and AMS header contain inconsistent data",
-                    0,
+                    Some(invoke_id),
                 ));
             }
+
+            let mut payload_buf = vec![0u8; payload_len as usize];
+
+            socket_rx
+                .read_exact(&mut payload_buf)
+                .map_err(|e| Error::io("receiving ADS data payload", e))?;
 
             // Check that the packet is meant for us.
             if (ads_header.dest_netid, ads_header.dest_port.get()) != (source.netid(), source.port()) {
                 continue;
             }
-
-            let invoke_id = ads_header.invoke_id.get();
 
             // If it looks like a reply, send it back to the requesting thread,
             // it will handle further validation.
@@ -615,29 +681,23 @@ impl ClientReceiver {
                 match pending.lock().expect("pending map lock poisoned").remove_entry(&invoke_id) {
                     Some((_, tx)) => {
                         if tx.send(Ok((ads_header, payload_buf))).is_err() {
-                            return Err(Error::IoSync(
+                            return Err(Error::other(
                                 "settling pending request",
-                                "channel closed, couldn't dispatch response",
-                                invoke_id,
+                                format!("response channel closed for invoke id {invoke_id}"),
                             ));
                         }
                     }
 
                     _ => {
-                        return Err(Error::Reply(
+                        return Err(Error::reply(
                             "settling pending request",
                             "invalid invoke id received from server, aborting connection",
-                            invoke_id,
+                            Some(invoke_id),
                         ))
                     }
                 };
             } else {
-                let notif_payload_len = LE::read_u32(&payload_buf);
-                if ads_header.state_flags != 4
-                    || ads_header.error_code != 0
-                    || notif_payload_len != payload_len - 4
-                    || notif_payload_len < 4
-                {
+                if ads_header.state_flags != 4 || ads_header.error_code != 0 {
                     continue;
                 }
 
@@ -681,38 +741,48 @@ impl Device<'_> {
             .take_while(|&&ch| ch > 0)
             .map(|&ch| ch as char)
             .collect::<String>();
+
         Ok(DeviceInfo { major: data.major, minor: data.minor, version: data.version.get(), name })
     }
 
     /// Read some data at a given index group/offset.  Returned data can be shorter than
     /// the buffer, the length is the return value.
     pub fn read(&self, index_group: u32, index_offset: u32, data: &mut [u8]) -> Result<usize> {
+        self.read_into(index_group, index_offset, data).map(|(_, len)| len)
+    }
+
+    fn read_into(&self, index_group: u32, index_offset: u32, data: &mut [u8]) -> Result<(InvokeId, usize)> {
         let header = IndexLength {
             index_group: U32::new(index_group),
             index_offset: U32::new(index_offset),
-            length: U32::new(data.len().try_into()?),
+            length: encode_u32("encoding data length", data.len())?,
         };
 
         let mut read_len = U32::new(0);
 
-        self.client.communicate(
+        let (id, reply_len) = self.client.communicate(
             Command::Read,
             self.addr,
             &[header.as_bytes()],
             &mut [read_len.as_mut_bytes(), data],
         )?;
 
-        Ok(read_len.get() as usize)
+        let len = check_read_length(Command::Read.action(), id, reply_len, read_len, data.len())?;
+        Ok((id, len))
     }
 
     /// Read some data at a given index group/offset, ensuring that the returned data has
     /// exactly the size of the passed buffer.
     pub fn read_exact(&self, index_group: u32, index_offset: u32, data: &mut [u8]) -> Result<()> {
-        let len = self.read(index_group, index_offset, data)?;
-        if len != data.len() {
-            return Err(Error::Reply("read data", "got less data than expected", len as u32));
-        }
-        Ok(())
+        self.read_exact_into(index_group, index_offset, data).map(drop)
+    }
+
+    pub(crate) fn read_exact_into(
+        &self, index_group: u32, index_offset: u32, data: &mut [u8],
+    ) -> Result<InvokeId> {
+        let (id, len) = self.read_into(index_group, index_offset, data)?;
+        check_length(Command::Read.action(), id, len, data.len())?;
+        Ok(id)
     }
 
     /// Read data of given type.
@@ -767,17 +837,19 @@ impl Device<'_> {
     /// ```
     pub fn read_multi(&self, requests: &mut [ReadRequest]) -> Result<()> {
         let nreq = requests.len();
-        let rlen = requests.iter().map(|r| size_of::<ResultLength>() + r.rbuf.len()).sum::<usize>();
+        let rlen = sum_lengths(requests.iter().map(|r| size_of::<ResultLength>() + r.rbuf.len()))?;
         let wlen = size_of::<IndexLength>() * nreq;
+
         let header = IndexLengthRW {
             // using SUMUP_READ_EX_2 since would return the actual returned
             // number of bytes, and no empty bytes if the read is short,
             // but then we'd have to reshuffle the buffers
             index_group: U32::new(crate::index::SUMUP_READ_EX),
             index_offset: U32::new(nreq as u32),
-            read_length: U32::new(rlen.try_into()?),
-            write_length: U32::new(wlen.try_into()?),
+            read_length: encode_u32("encoding read length", rlen)?,
+            write_length: encode_u32("encoding write length", wlen)?,
         };
+
         let mut read_len = U32::new(0);
         let mut w_buffers = vec![header.as_bytes()];
         let mut r_buffers = (0..2 * nreq + 1).map(|_| &mut [][..]).collect_vec();
@@ -787,9 +859,18 @@ impl Device<'_> {
             r_buffers[1 + i] = req.res.as_mut_bytes();
             r_buffers[1 + nreq + i] = req.rbuf;
         }
-        self.client
-            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
-        Ok(())
+
+        let (id, reply_len) =
+            self.client
+                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+
+        let len = check_read_length("multi-read data", id, reply_len, read_len, rlen)?;
+
+        for req in requests.iter() {
+            req.res.check_capacity(id, req.rbuf.len())?;
+        }
+
+        check_length("multi-read data", id, len, rlen)
     }
 
     /// Write some data to a given index group/offset.
@@ -797,8 +878,9 @@ impl Device<'_> {
         let header = IndexLength {
             index_group: U32::new(index_group),
             index_offset: U32::new(index_offset),
-            length: U32::new(data.len().try_into()?),
+            length: encode_u32("encoding data length", data.len())?,
         };
+
         self.client
             .communicate(Command::Write, self.addr, &[header.as_bytes(), data], &mut [])?;
         Ok(())
@@ -846,13 +928,15 @@ impl Device<'_> {
     pub fn write_multi(&self, requests: &mut [WriteRequest]) -> Result<()> {
         let nreq = requests.len();
         let rlen = size_of::<u32>() * nreq;
-        let wlen = requests.iter().map(|r| size_of::<IndexLength>() + r.wbuf.len()).sum::<usize>();
+        let wlen = sum_lengths(requests.iter().map(|r| size_of::<IndexLength>() + r.wbuf.len()))?;
+
         let header = IndexLengthRW {
             index_group: U32::new(crate::index::SUMUP_WRITE),
             index_offset: U32::new(nreq as u32),
-            read_length: U32::new(rlen.try_into()?),
-            write_length: U32::new(wlen.try_into()?),
+            read_length: encode_u32("encoding read length", rlen)?,
+            write_length: encode_u32("encoding write length", wlen)?,
         };
+
         let mut read_len = U32::new(0);
         let mut w_buffers = vec![&[][..]; 2 * nreq + 1];
         let mut r_buffers = vec![read_len.as_mut_bytes()];
@@ -862,9 +946,13 @@ impl Device<'_> {
             w_buffers[1 + nreq + i] = req.wbuf;
             r_buffers.push(req.res.as_mut_bytes());
         }
-        self.client
-            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
-        Ok(())
+
+        let (id, reply_len) =
+            self.client
+                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+
+        let len = check_read_length("multi-write data", id, reply_len, read_len, rlen)?;
+        check_length("multi-write data", id, len, rlen)
     }
 
     /// Write some data to a given index group/offset and then read back some
@@ -873,31 +961,37 @@ impl Device<'_> {
     pub fn write_read(
         &self, index_group: u32, index_offset: u32, write_data: &[u8], read_data: &mut [u8],
     ) -> Result<usize> {
+        self.write_read_into(index_group, index_offset, write_data, read_data)
+            .map(|(_, len)| len)
+    }
+
+    fn write_read_into(
+        &self, index_group: u32, index_offset: u32, write_data: &[u8], read_data: &mut [u8],
+    ) -> Result<(InvokeId, usize)> {
         let header = IndexLengthRW {
             index_group: U32::new(index_group),
             index_offset: U32::new(index_offset),
-            read_length: U32::new(read_data.len().try_into()?),
-            write_length: U32::new(write_data.len().try_into()?),
+            read_length: encode_u32("encoding read length", read_data.len())?,
+            write_length: encode_u32("encoding write length", write_data.len())?,
         };
         let mut read_len = U32::new(0);
-        self.client.communicate(
+        let (id, reply_len) = self.client.communicate(
             Command::ReadWrite,
             self.addr,
             &[header.as_bytes(), write_data],
             &mut [read_len.as_mut_bytes(), read_data],
         )?;
-        Ok(read_len.get() as usize)
+
+        let len = check_read_length(Command::ReadWrite.action(), id, reply_len, read_len, read_data.len())?;
+        Ok((id, len))
     }
 
     /// Like `write_read`, but ensure the returned data length matches the output buffer.
     pub fn write_read_exact(
         &self, index_group: u32, index_offset: u32, write_data: &[u8], read_data: &mut [u8],
     ) -> Result<()> {
-        let len = self.write_read(index_group, index_offset, write_data, read_data)?;
-        if len != read_data.len() {
-            return Err(Error::Reply("write/read data", "got less data than expected", len as u32));
-        }
-        Ok(())
+        let (id, len) = self.write_read_into(index_group, index_offset, write_data, read_data)?;
+        check_length(Command::ReadWrite.action(), id, len, read_data.len())
     }
 
     /// Write multiple index groups/offsets with one ADS request (a "sum-up" request).
@@ -911,17 +1005,16 @@ impl Device<'_> {
     /// See [`Device::read_multi`] or [`Device::write_multi`] for analogous usage examples.
     pub fn write_read_multi(&self, requests: &mut [WriteReadRequest]) -> Result<()> {
         let nreq = requests.len();
-        let rlen = requests.iter().map(|r| size_of::<ResultLength>() + r.rbuf.len()).sum::<usize>();
-        let wlen = requests
-            .iter()
-            .map(|r| size_of::<IndexLengthRW>() + r.wbuf.len())
-            .sum::<usize>();
+        let rlen = sum_lengths(requests.iter().map(|r| size_of::<ResultLength>() + r.rbuf.len()))?;
+        let wlen = sum_lengths(requests.iter().map(|r| size_of::<IndexLengthRW>() + r.wbuf.len()))?;
+
         let header = IndexLengthRW {
             index_group: U32::new(crate::index::SUMUP_READWRITE),
             index_offset: U32::new(nreq as u32),
-            read_length: U32::new(rlen.try_into()?),
-            write_length: U32::new(wlen.try_into()?),
+            read_length: encode_u32("encoding read length", rlen)?,
+            write_length: encode_u32("encoding write length", wlen)?,
         };
+
         let mut read_len = U32::new(0);
         let mut w_buffers = vec![&[][..]; 2 * nreq + 1];
         let mut r_buffers = (0..2 * nreq + 1).map(|_| &mut [][..]).collect_vec();
@@ -934,8 +1027,21 @@ impl Device<'_> {
             r_buffers[1 + nreq + i] = req.rbuf;
         }
 
-        self.client
-            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+        let (id, reply_len) =
+            self.client
+                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+
+        let len = check_read_length("multi-read/write data", id, reply_len, read_len, rlen)?;
+
+        for req in requests.iter() {
+            req.res.check_capacity(id, req.rbuf.len())?;
+        }
+
+        let lengths = requests
+            .iter()
+            .map(|req| size_of::<ResultLength>() + req.res.length.get() as usize);
+
+        check_length("multi-read/write data", id, len, lengths.sum())?;
 
         // unfortunately SUMUP_READWRITE returns only the actual read bytes for each
         // request, so if there are short reads the buffers got filled wrongly
@@ -946,12 +1052,14 @@ impl Device<'_> {
     /// Return the ADS and device state of the device.
     pub fn get_state(&self) -> Result<(AdsState, u16)> {
         let mut state = ReadState::new_zeroed();
-        self.client
-            .communicate(Command::ReadState, self.addr, &[], &mut [state.as_mut_bytes()])?;
+        let (id, _) =
+            self.client
+                .communicate(Command::ReadState, self.addr, &[], &mut [state.as_mut_bytes()])?;
 
         // Convert ADS state to the enum type
-        let ads_state = AdsState::try_from(state.ads_state.get())
-            .map_err(|e| Error::Reply("read state", e, state.ads_state.get().into()))?;
+        let raw_state = state.ads_state.get();
+        let ads_state = AdsState::try_from(raw_state)
+            .map_err(|e| Error::reply(Command::ReadState.action(), format!("{e} ({raw_state})"), Some(id)))?;
 
         Ok((ads_state, state.dev_state.get()))
     }
@@ -974,20 +1082,16 @@ impl Device<'_> {
     /// obtained from `get_notification_channel` on the `Client` object.
     /// The returned `Handle` can be used to check which notification has fired.
     ///
-    /// If the notification is not deleted explictly using `delete_notification`
+    /// A notification length above `u32::MAX` bytes returns
+    /// [`ErrorKind::Other`](crate::errors::ErrorKind::Other).
+    ///
+    /// If the notification is not deleted explicitly using `delete_notification`
     /// and the `Handle`, it is deleted when the `Client` object is dropped.
     pub fn add_notification(
         &self, index_group: u32, index_offset: u32, attributes: &notif::Attributes,
     ) -> Result<notif::Handle> {
-        let data = AddNotif {
-            index_group: U32::new(index_group),
-            index_offset: U32::new(index_offset),
-            length: U32::new(attributes.length.try_into()?),
-            trans_mode: U32::new(attributes.trans_mode as u32),
-            max_delay: U32::new(attributes.max_delay.as_ticks()),
-            cycle_time: U32::new(attributes.cycle_time.as_ticks()),
-            reserved: [0; 16],
-        };
+        let data = AddNotif::new(index_group, index_offset, attributes)?;
+
         let mut handle = U32::new(0);
         self.client.communicate(
             Command::AddNotification,
@@ -1007,31 +1111,37 @@ impl Device<'_> {
 
     /// Add multiple notification handles.
     ///
-    /// This function only returns Err on errors that cause the whole sum-up
-    /// request to fail (e.g. if the device doesn't support such requests).  If
-    /// the request as a whole succeeds, each single read can have returned its
-    /// own error.  The [`AddNotifRequest::handle`] method will return either
-    /// the returned handle or the error for each read.
+    /// If any notification length exceeds `u32::MAX` bytes, this
+    /// returns [`ErrorKind::Other`](crate::errors::ErrorKind::Other) before sending the batch.
+    /// If the batch succeeds, use [`AddNotifRequest::handle`] to check each result.
     pub fn add_notification_multi(&self, requests: &mut [AddNotifRequest]) -> Result<()> {
         let nreq = requests.len();
         let rlen = size_of::<ResultLength>() * nreq;
         let wlen = size_of::<AddNotif>() * nreq;
+
         let header = IndexLengthRW {
             index_group: U32::new(crate::index::SUMUP_ADDDEVNOTE),
             index_offset: U32::new(nreq as u32),
-            read_length: U32::new(rlen.try_into()?),
-            write_length: U32::new(wlen.try_into()?),
+            read_length: encode_u32("encoding read length", rlen)?,
+            write_length: encode_u32("encoding write length", wlen)?,
         };
+
         let mut read_len = U32::new(0);
         let mut w_buffers = vec![header.as_bytes()];
         let mut r_buffers = vec![read_len.as_mut_bytes()];
+
         for req in requests.iter_mut() {
-            w_buffers.push(req.req.as_bytes());
+            let data = req.req.as_ref().map_err(Clone::clone)?;
+            w_buffers.push(data.as_bytes());
             r_buffers.push(req.res.as_mut_bytes());
         }
 
-        self.client
-            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+        let (id, reply_len) =
+            self.client
+                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+
+        let len = check_read_length("multi-add notification", id, reply_len, read_len, rlen)?;
+        check_length("multi-add notification", id, len, rlen)?;
 
         for req in requests {
             if let Ok(handle) = req.handle() {
@@ -1074,12 +1184,14 @@ impl Device<'_> {
         let nreq = requests.len();
         let rlen = size_of::<u32>() * nreq;
         let wlen = size_of::<u32>() * nreq;
+
         let header = IndexLengthRW {
             index_group: U32::new(crate::index::SUMUP_DELDEVNOTE),
             index_offset: U32::new(nreq as u32),
-            read_length: U32::new(rlen.try_into()?),
-            write_length: U32::new(wlen.try_into()?),
+            read_length: encode_u32("encoding read length", rlen)?,
+            write_length: encode_u32("encoding write length", wlen)?,
         };
+
         let mut read_len = U32::new(0);
         let mut w_buffers = vec![header.as_bytes()];
         let mut r_buffers = vec![read_len.as_mut_bytes()];
@@ -1088,8 +1200,12 @@ impl Device<'_> {
             r_buffers.push(req.res.as_mut_bytes());
         }
 
-        self.client
-            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+        let (id, reply_len) =
+            self.client
+                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
+
+        let len = check_read_length("multi-delete notification", id, reply_len, read_len, rlen)?;
+        check_length("multi-delete notification", id, len, rlen)?;
 
         for req in requests {
             if req.ensure().is_ok() {
@@ -1262,6 +1378,18 @@ pub(crate) struct ResultLength {
     pub length: U32,
 }
 
+impl ResultLength {
+    fn check_capacity(&self, id: InvokeId, capacity: usize) -> Result<()> {
+        let len = self.length.get() as usize;
+        if len > capacity {
+            let detail = format!("reported {len} bytes for a {capacity}-byte buffer");
+            return Err(Error::reply("decoding batch result", detail, Some(id)));
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 pub(crate) struct IndexLengthRW {
@@ -1298,6 +1426,22 @@ pub(crate) struct AddNotif {
     pub reserved: [u8; 16],
 }
 
+impl AddNotif {
+    fn new(index_group: u32, index_offset: u32, attributes: &notif::Attributes) -> Result<Self> {
+        let length = encode_u32("encoding notification length", attributes.length)?;
+
+        Ok(Self {
+            index_group: U32::new(index_group),
+            index_offset: U32::new(index_offset),
+            length,
+            trans_mode: U32::new(attributes.trans_mode as u32),
+            max_delay: U32::new(attributes.max_delay.as_ticks()),
+            cycle_time: U32::new(attributes.cycle_time.as_ticks()),
+            reserved: [0; 16],
+        })
+    }
+}
+
 /// A single request for a [`Device::read_multi`] request.
 pub struct ReadRequest<'buf> {
     req: IndexLength,
@@ -1324,9 +1468,12 @@ impl<'buf> ReadRequest<'buf> {
     /// If the request returned an error, returns Err.
     pub fn data(&self) -> Result<&[u8]> {
         if self.res.result.get() != 0 {
-            ads_error("multi-read data", self.res.result.get())
+            Err(Error::ads("multi-read data", self.res.result.get()))
         } else {
-            Ok(&self.rbuf[..self.res.length.get() as usize])
+            let len = self.res.length.get() as usize;
+            self.rbuf
+                .get(..len)
+                .ok_or_else(|| Error::reply("decoding batch result", "invalid data length", None))
         }
     }
 }
@@ -1357,7 +1504,7 @@ impl<'buf> WriteRequest<'buf> {
     /// If the request returned an error, returns Err.
     pub fn ensure(&self) -> Result<()> {
         if self.res.get() != 0 {
-            ads_error("multi-write data", self.res.get())
+            Err(Error::ads("multi-write data", self.res.get()))
         } else {
             Ok(())
         }
@@ -1396,46 +1543,39 @@ impl<'buf> WriteReadRequest<'buf> {
     /// If the request returned an error, returns Err.
     pub fn data(&self) -> Result<&[u8]> {
         if self.res.result.get() != 0 {
-            ads_error("multi-read/write data", self.res.result.get())
+            Err(Error::ads("multi-read/write data", self.res.result.get()))
         } else {
-            Ok(&self.rbuf[..self.res.length.get() as usize])
+            let len = self.res.length.get() as usize;
+            self.rbuf
+                .get(..len)
+                .ok_or_else(|| Error::reply("decoding batch result", "invalid data length", None))
         }
     }
 }
 
 /// A single request for a [`Device::add_notification_multi`] request.
 pub struct AddNotifRequest {
-    req: AddNotif,
+    req: Result<AddNotif>,
     res: ResultLength, // length is the handle
 }
 
 impl AddNotifRequest {
     /// Create the request with given index group, index offset and notification
-    /// attributes.
-    ///
-    /// Returns `Err(Error::Overflow)` if the notification length exceeds the
-    /// 32-bit range of the ADS request.
-    pub fn new(index_group: u32, index_offset: u32, attributes: &notif::Attributes) -> Result<Self> {
-        Ok(Self {
-            req: AddNotif {
-                index_group: U32::new(index_group),
-                index_offset: U32::new(index_offset),
-                length: U32::new(attributes.length.try_into()?),
-                trans_mode: U32::new(attributes.trans_mode as u32),
-                max_delay: U32::new(attributes.max_delay.as_ticks()),
-                cycle_time: U32::new(attributes.cycle_time.as_ticks()),
-                reserved: [0; 16],
-            },
-            res: ResultLength::new_zeroed(),
-        })
+    /// attributes. Validation errors are returned by [`Device::add_notification_multi`]
+    /// and [`Self::handle`].
+    pub fn new(index_group: u32, index_offset: u32, attributes: &notif::Attributes) -> Self {
+        let req = AddNotif::new(index_group, index_offset, attributes);
+        Self { req, res: ResultLength::new_zeroed() }
     }
 
     /// Get the returned notification handle.
     ///
     /// If the request returned an error, returns Err.
     pub fn handle(&self) -> Result<notif::Handle> {
+        self.req.as_ref().map_err(Clone::clone)?;
+
         if self.res.result.get() != 0 {
-            ads_error("multi-read/write data", self.res.result.get())
+            Err(Error::ads("multi-add notification", self.res.result.get()))
         } else {
             Ok(self.res.length.get())
         }
@@ -1460,7 +1600,7 @@ impl DelNotifRequest {
     /// If the request returned an error, returns Err.
     pub fn ensure(&self) -> Result<()> {
         if self.res.get() != 0 {
-            ads_error("multi-read/write data", self.res.get())
+            Err(Error::ads("multi-delete notification", self.res.get()))
         } else {
             Ok(())
         }
@@ -1475,7 +1615,6 @@ fn fixup_write_read_return_buffers(requests: &mut [WriteReadRequest]) {
         .scan((0, 0), |(init_cum, act_cum), req| {
             let (init, act) = (req.rbuf.len(), req.res.length.get() as usize);
             let current = Some((*init_cum, *act_cum, init, act));
-            assert!(init >= act);
             *init_cum += init;
             *act_cum += act;
             current

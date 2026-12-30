@@ -31,6 +31,14 @@ fn udp_replier(sock: UdpSocket) {
 }
 
 #[test]
+fn truncated_udp_reply_has_no_invoke_id() {
+    let header = udp::BECKHOFF_UDP_MAGIC.to_le_bytes();
+    let parsed = udp::Message::parse(&header, udp::ServiceId::Identify, true);
+    let err = parsed.err().expect("accepted a truncated reply");
+    assert!(matches!(err.kind(), crate::errors::ErrorKind::Reply(_, None)));
+}
+
+#[test]
 fn test_udp() {
     let serversock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = serversock.local_addr().unwrap().port();

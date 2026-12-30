@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::test::{config_test_server, ServerOpts};
-use crate::{AdsDuration, AmsAddr, AmsNetId, Client, Device, Error, Source, Timeouts};
+use crate::{errors::ErrorKind, AdsDuration, AmsAddr, AmsNetId, Client, Device, Source, Timeouts};
 
 fn run_test(opts: ServerOpts, f: impl Fn(Device)) {
     let timeouts = if let Some(tmo) = opts.timeout { Timeouts::new(tmo) } else { Timeouts::none() };
@@ -17,7 +17,8 @@ fn run_test(opts: ServerOpts, f: impl Fn(Device)) {
 #[test]
 fn test_garbage_packet() {
     run_test(ServerOpts { garbage_header: true, ..Default::default() }, |device| {
-        let _ = device.get_info().unwrap_err();
+        let err = device.get_info().unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Reply(_, Some(1))));
     })
 }
 
@@ -26,11 +27,11 @@ fn test_timeout() {
     run_test(
         ServerOpts { timeout: Some(Duration::from_millis(1)), ..Default::default() },
         |device| {
-            use std::io::ErrorKind;
+            use std::io::ErrorKind::{TimedOut, WouldBlock};
             let err = device.get_info().unwrap_err();
 
-            match err {
-                Error::Io(_, err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => (),
+            match err.kind() {
+                ErrorKind::Io(source) if matches!(source.as_ref().kind(), WouldBlock | TimedOut) => (),
                 _ => panic!("unexpected error from timeout: {}", err),
             }
         },
@@ -40,10 +41,8 @@ fn test_timeout() {
 #[test]
 fn test_wrong_invokeid() {
     run_test(ServerOpts { ignore_invokeid: true, ..Default::default() }, |device| {
-        assert!(matches!(
-            device.get_info().unwrap_err(),
-            Error::Reply(_, "invalid invoke id received from server, aborting connection", _)
-        ));
+        let err = device.get_info().unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Reply(_, Some(0))));
     })
 }
 
@@ -74,11 +73,10 @@ fn test_readwrite() {
         device.read_exact(0x04020, 7, &mut buf).unwrap();
         assert_eq!(data, buf);
 
-        assert!(matches!(device.read_exact(0x4021, 0, &mut buf), Err(Error::Ads(_, _, 0x702))));
-        assert!(matches!(
-            device.read_exact(0x4020, 98765, &mut buf),
-            Err(Error::Ads(_, _, 0x703))
-        ));
+        let bad_group = device.read_exact(0x4021, 0, &mut buf).unwrap_err();
+        let bad_offset = device.read_exact(0x4020, 98765, &mut buf).unwrap_err();
+        assert!(matches!(bad_group.kind(), ErrorKind::Ads(0x702)));
+        assert!(matches!(bad_offset.kind(), ErrorKind::Ads(0x703)));
 
         device.write_value(0x4020, 7, &0xdeadbeef_u32).unwrap();
         assert!(device.read_value::<u32>(0x4020, 7).unwrap() == 0xdeadbeef);
@@ -143,7 +141,8 @@ fn test_fileaccess() {
         let mut vec = vec![];
         file.read_to_end(&mut vec).unwrap();
         assert!(vec.len() == 888);
-        assert!(File::delete(device, "/etc/passwd", 0).is_err());
+        let err = File::delete(device, "/etc/passwd", 0).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Ads(0xffff)));
         drop(file);
 
         File::delete(device, "/etc/passwd", 0).unwrap();

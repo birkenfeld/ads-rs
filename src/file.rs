@@ -2,6 +2,7 @@
 
 use std::io;
 
+use crate::errors::ErrorKind;
 use crate::index;
 use crate::{Device, Error, Result};
 use byteorder::{ByteOrder, LE};
@@ -46,7 +47,11 @@ pub fn listdir(device: Device, dirname: impl AsRef<[u8]>) -> Result<Vec<(Vec<u8>
 
     loop {
         match device.write_read_exact(index::FILE_BROWSE, offset, &argument, &mut buf) {
-            Ok(_) => {
+            // "Not found" marks the end of the list.
+            Err(err) if matches!(err.kind(), ErrorKind::Ads(0x70c)) => return Ok(files),
+            Err(err) => return Err(err),
+
+            Ok(()) => {
                 let attrs = LE::read_u32(&buf[4..8]);
                 let sizeh = LE::read_u32(&buf[32..36]);
                 let sizel = LE::read_u32(&buf[36..40]);
@@ -54,10 +59,8 @@ pub fn listdir(device: Device, dirname: impl AsRef<[u8]>) -> Result<Vec<(Vec<u8>
                 let name = buf[48..].iter().copied().take_while(|&b| b != 0).collect();
                 files.push((name, attrs, size));
             }
-            // Error "not found" means the end of the list.
-            Err(Error::Ads(_, _, 0x70c)) => return Ok(files),
-            Err(e) => return Err(e),
         }
+
         offset = LE::read_u32(&buf[..4]);
         argument.clear();
     }
@@ -94,12 +97,22 @@ impl Drop for File<'_> {
 
 // Map an ads::Error to an io::Error, trying to keep semantics where possible
 fn map_error(e: Error) -> io::Error {
-    match e {
-        Error::Io(_, io_error) => io_error,
-        Error::Ads(_, _, 0x704) => io::ErrorKind::InvalidInput.into(),
-        Error::Ads(_, _, 0x70C) => io::ErrorKind::NotFound.into(),
-        _ => io::Error::new(io::ErrorKind::Other, e.to_string()),
-    }
+    let kind = match e.kind() {
+        ErrorKind::Ads(0x704) => io::ErrorKind::InvalidInput,
+        ErrorKind::Ads(0x70c) => io::ErrorKind::NotFound,
+
+        ErrorKind::Io(source) => {
+            if let Some(code) = source.as_ref().raw_os_error() {
+                return io::Error::from_raw_os_error(code);
+            }
+
+            source.as_ref().kind()
+        }
+
+        _ => io::ErrorKind::Other,
+    };
+
+    io::Error::new(kind, e)
 }
 
 /// File read mode.

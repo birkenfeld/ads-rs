@@ -2,6 +2,8 @@
 
 ## 0.5.0 -- unreleased
 
+- **Breaking** `Client::communicate` now returns `Result<(InvokeId, usize)>`.
+  Pass the same output buffers and use the second tuple element for the reply length.
 - **Breaking** `notif::Attributes` now takes `AdsDuration` for `max_delay` and
   `cycle_time` (#55). Single and batch requests send 100 ns ticks, matching
   [Beckhoff's ADS client](https://github.com/Beckhoff/ADS/blob/86429369ae9ab01c51ab12c551fb72a7a7caa398/AdsLib/standalone/AdsDef.h#L399-L405).

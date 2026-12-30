@@ -1,15 +1,14 @@
 //! Wrappers for symbol operations and symbol handles.
 
 use std::collections::HashMap;
-use std::convert::TryInto;
-use std::io::Read;
+use std::convert::{TryFrom, TryInto};
+use std::io;
 
 use byteorder::{ByteOrder, ReadBytesExt, LE};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::errors::{ErrContext, Error};
 use crate::index;
-use crate::{Device, Result};
+use crate::{Device, Error, InvokeId, Result};
 
 /// A handle to a variable within the ADS device.
 ///
@@ -204,13 +203,33 @@ pub fn get_symbol_info(device: Device<'_>) -> Result<(Vec<Symbol>, TypeMap)> {
 
     // Query the type info.
     let mut type_data = vec![0; types_len];
-    device.read_exact(index::SYM_DT_UPLOAD, 0, &mut type_data)?;
+    let type_id = device.read_exact_into(index::SYM_DT_UPLOAD, 0, &mut type_data)?;
 
     // Query the symbol info.
     let mut symbol_data = vec![0; symbol_len];
-    device.read_exact(index::SYM_UPLOAD, 0, &mut symbol_data)?;
+    let symbol_id = device.read_exact_into(index::SYM_UPLOAD, 0, &mut symbol_data)?;
 
-    decode_symbol_info(symbol_data, type_data)
+    decode_uploads(&symbol_data, Some(symbol_id), &type_data, Some(type_id))
+}
+
+fn take_bytes<'a>(data: &mut &'a [u8], size: usize) -> io::Result<&'a [u8]> {
+    let bytes = data.get(..size).ok_or(io::ErrorKind::UnexpectedEof)?;
+    *data = &data[size..];
+    Ok(bytes)
+}
+
+fn take_entry<'a>(data: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    let size = data.read_u32::<LE>()? as usize;
+    let payload = size
+        .checked_sub(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid entry size {size}")))?;
+
+    take_bytes(data, payload)
+}
+
+fn take_string(data: &mut &[u8], len: usize) -> io::Result<String> {
+    let bytes = take_bytes(data, len + 1)?;
+    Ok(String::from_utf8_lossy(&bytes[..len]).into_owned())
 }
 
 /// Decode symbol and type information from the PLC.
@@ -220,60 +239,74 @@ pub fn get_symbol_info(device: Device<'_>) -> Result<(Vec<Symbol>, TypeMap)> {
 ///
 /// Returns a list of symbols, and a map of type names to types.
 pub fn decode_symbol_info(symbol_data: Vec<u8>, type_data: Vec<u8>) -> Result<(Vec<Symbol>, TypeMap)> {
-    // Decode the type info.
-    let mut buf = [0; 1024];
-    let mut data_ptr = type_data.as_slice();
-    let mut type_map = HashMap::new();
+    decode_uploads(&symbol_data, None, &type_data, None)
+}
 
-    fn decode_type_info(mut ptr: &[u8], parent: Option<&mut Type>) -> Result<Option<Type>> {
-        let ctx = "decoding type info";
+fn decode_uploads(
+    mut symbol_data: &[u8], symbol_id: Option<InvokeId>, mut type_data: &[u8], type_id: Option<InvokeId>,
+) -> Result<(Vec<Symbol>, TypeMap)> {
+    fn decode_type_info(
+        mut ptr: &[u8], parent: Option<&mut Type>, type_id: Option<InvokeId>,
+    ) -> Result<Option<Type>> {
+        let parse_error = |err| Error::reply("decoding type info", err, type_id);
+        let version = ptr.read_u32::<LE>().map_err(parse_error)?;
 
-        let mut buf = [0; 1024];
-        let version = ptr.read_u32::<LE>().ctx(ctx)?;
         if version != 1 {
-            return Err(Error::Reply(ctx, "unknown type info version", version));
+            return Err(Error::reply(
+                "decoding type info",
+                format!("unknown type info version {version}"),
+                type_id,
+            ));
         }
-        let _subitem_index = ptr.read_u16::<LE>().ctx(ctx)?;
-        let _plc_interface_id = ptr.read_u16::<LE>().ctx(ctx)?;
-        let _reserved = ptr.read_u32::<LE>().ctx(ctx)?;
-        let size = ptr.read_u32::<LE>().ctx(ctx)? as usize;
-        let offset = ptr.read_u32::<LE>().ctx(ctx)?;
-        let base_type = ptr.read_u32::<LE>().ctx(ctx)?;
-        let flags = ptr.read_u32::<LE>().ctx(ctx)?;
-        let len_name = ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        let len_type = ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        let len_comment = ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        let array_dim = ptr.read_u16::<LE>().ctx(ctx)?;
-        let sub_items = ptr.read_u16::<LE>().ctx(ctx)?;
-        ptr.read_exact(&mut buf[..len_name + 1]).ctx(ctx)?;
-        let name = String::from_utf8_lossy(&buf[..len_name]).into_owned();
-        ptr.read_exact(&mut buf[..len_type + 1]).ctx(ctx)?;
-        let typ = String::from_utf8_lossy(&buf[..len_type]).into_owned();
-        ptr = &ptr[len_comment + 1..];
+
+        let _subitem_index = ptr.read_u16::<LE>().map_err(parse_error)?;
+        let _plc_interface_id = ptr.read_u16::<LE>().map_err(parse_error)?;
+        let _reserved = ptr.read_u32::<LE>().map_err(parse_error)?;
+        let size = ptr.read_u32::<LE>().map_err(parse_error)? as usize;
+        let offset = ptr.read_u32::<LE>().map_err(parse_error)?;
+        let base_type = ptr.read_u32::<LE>().map_err(parse_error)?;
+        let flags = ptr.read_u32::<LE>().map_err(parse_error)?;
+        let len_name = ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+        let len_type = ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+        let len_comment = ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+        let array_dim = ptr.read_u16::<LE>().map_err(parse_error)?;
+        let sub_items = ptr.read_u16::<LE>().map_err(parse_error)?;
+
+        let name = take_string(&mut ptr, len_name).map_err(parse_error)?;
+        let typ = take_string(&mut ptr, len_type).map_err(parse_error)?;
+        take_bytes(&mut ptr, len_comment + 1).map_err(parse_error)?;
 
         let mut array = vec![];
         for _ in 0..array_dim {
-            let lower = ptr.read_i32::<LE>().ctx(ctx)?;
-            let total = ptr.read_i32::<LE>().ctx(ctx)?;
-            array.push((lower, lower + total - 1));
+            let lower = ptr.read_i32::<LE>().map_err(parse_error)?;
+            let total = ptr.read_i32::<LE>().map_err(parse_error)?;
+            let upper = i32::try_from(i64::from(lower) + i64::from(total) - 1)
+                .map_err(|_| Error::reply("decoding type info", "invalid array bounds", type_id))?;
+
+            array.push((lower, upper));
         }
 
         if let Some(parent) = parent {
-            assert_eq!(sub_items, 0);
+            if sub_items != 0 {
+                return Err(Error::reply("decoding type info", "unexpected nested fields", type_id));
+            }
+
             // Offset -1 marks that the field is placed somewhere else in memory
             // (e.g. AT %Mxx).
             let offset = if offset == 0xFFFF_FFFF { None } else { Some(offset) };
             parent.fields.push(Field { name, typ, offset, size, array, base_type, flags });
             Ok(None)
         } else {
-            assert_eq!(offset, 0);
+            if offset != 0 {
+                let detail = format!("unexpected base type offset {offset}");
+                return Err(Error::reply("decoding type info", detail, type_id));
+            }
+
             let mut typinfo = Type { name, size, array, base_type, flags, fields: Vec::new() };
 
             for _ in 0..sub_items {
-                let sub_size = ptr.read_u32::<LE>().ctx(ctx)? as usize;
-                let (sub_ptr, rest) = ptr.split_at(sub_size - 4);
-                decode_type_info(sub_ptr, Some(&mut typinfo))?;
-                ptr = rest;
+                let sub_ptr = take_entry(&mut ptr).map_err(parse_error)?;
+                decode_type_info(sub_ptr, Some(&mut typinfo), type_id)?;
             }
 
             // following fields (variable length), which we jump over:
@@ -289,34 +322,33 @@ pub fn decode_symbol_info(symbol_data: Vec<u8>, type_data: Vec<u8>) -> Result<(V
         }
     }
 
-    while !data_ptr.is_empty() {
-        let entry_size = data_ptr.read_u32::<LE>().ctx("decoding type info")? as usize;
-        let (entry_ptr, rest) = data_ptr.split_at(entry_size - 4);
-        let typ = decode_type_info(entry_ptr, None)?.expect("base type");
+    let mut type_map = HashMap::new();
+    let parse_type_error = |err| Error::reply("decoding type info", err, type_id);
+
+    while !type_data.is_empty() {
+        let entry = take_entry(&mut type_data).map_err(parse_type_error)?;
+        let typ = decode_type_info(entry, None, type_id)?.expect("base type");
         type_map.insert(typ.name.clone(), typ);
-        data_ptr = rest;
     }
 
-    // Decode the symbol info.
     let mut symbols = Vec::new();
-    let mut data_ptr = symbol_data.as_slice();
-    let ctx = "decoding symbol info";
-    while !data_ptr.is_empty() {
-        let entry_size = data_ptr.read_u32::<LE>().ctx(ctx)? as usize;
-        let (mut entry_ptr, rest) = data_ptr.split_at(entry_size - 4);
-        let ix_group = entry_ptr.read_u32::<LE>().ctx(ctx)?;
-        let ix_offset = entry_ptr.read_u32::<LE>().ctx(ctx)?;
-        let size = entry_ptr.read_u32::<LE>().ctx(ctx)? as usize;
-        let base_type = entry_ptr.read_u32::<LE>().ctx(ctx)?;
-        let flags = entry_ptr.read_u16::<LE>().ctx(ctx)? as u32;
-        let _legacy_array_dim = entry_ptr.read_u16::<LE>().ctx(ctx)?;
-        let len_name = entry_ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        let len_type = entry_ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        let _len_comment = entry_ptr.read_u16::<LE>().ctx(ctx)? as usize;
-        entry_ptr.read_exact(&mut buf[..len_name + 1]).ctx(ctx)?;
-        let name = String::from_utf8_lossy(&buf[..len_name]).into_owned();
-        entry_ptr.read_exact(&mut buf[..len_type + 1]).ctx(ctx)?;
-        let typ = String::from_utf8_lossy(&buf[..len_type]).into_owned();
+    let parse_error = |err| Error::reply("decoding symbol info", err, symbol_id);
+
+    while !symbol_data.is_empty() {
+        let mut entry_ptr = take_entry(&mut symbol_data).map_err(parse_error)?;
+        let ix_group = entry_ptr.read_u32::<LE>().map_err(parse_error)?;
+        let ix_offset = entry_ptr.read_u32::<LE>().map_err(parse_error)?;
+        let size = entry_ptr.read_u32::<LE>().map_err(parse_error)? as usize;
+        let base_type = entry_ptr.read_u32::<LE>().map_err(parse_error)?;
+        let flags = entry_ptr.read_u16::<LE>().map_err(parse_error)? as u32;
+        let _legacy_array_dim = entry_ptr.read_u16::<LE>().map_err(parse_error)?;
+        let len_name = entry_ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+        let len_type = entry_ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+        let _len_comment = entry_ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+
+        let name = take_string(&mut entry_ptr, len_name).map_err(parse_error)?;
+        let typ = take_string(&mut entry_ptr, len_type).map_err(parse_error)?;
+
         // following fields (variable length), which we jump over:
         // - comment with \0
         // - type GUID if flags has Type GUID
@@ -325,8 +357,6 @@ pub fn decode_symbol_info(symbol_data: Vec<u8>, type_data: Vec<u8>) -> Result<(V
         // - if flags2 has Old names
 
         symbols.push(Symbol { name, ix_group, ix_offset, typ, size, base_type, flags });
-
-        data_ptr = rest;
     }
 
     Ok((symbols, type_map))
