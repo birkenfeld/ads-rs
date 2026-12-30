@@ -1,7 +1,7 @@
 //! Time intervals used in ADS notification requests.
 
 use std::convert::TryFrom;
-use std::num::{TryFromIntError};
+use std::num::TryFromIntError;
 use std::time::Duration;
 
 const NANOS_PER_TICK: u64 = 100;
@@ -41,7 +41,6 @@ impl AdsDuration {
     pub const fn from_micros(micros: u32) -> Self {
         Self::from_ticks(micros.saturating_mul(10))
     }
-
 
     /// Create a duration from whole milliseconds.
     /// Saturates if the number of milliseconds exceeds the maximum representable duration.
