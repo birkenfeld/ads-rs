@@ -984,8 +984,8 @@ impl Device<'_> {
             index_offset: U32::new(index_offset),
             length: U32::new(attributes.length.try_into()?),
             trans_mode: U32::new(attributes.trans_mode as u32),
-            max_delay: U32::new(attributes.max_delay.as_millis().try_into()?),
-            cycle_time: U32::new(attributes.cycle_time.as_millis().try_into()?),
+            max_delay: U32::new(attributes.max_delay.as_ticks()),
+            cycle_time: U32::new(attributes.cycle_time.as_ticks()),
             reserved: [0; 16],
         };
         let mut handle = U32::new(0);
@@ -1419,8 +1419,8 @@ impl AddNotifRequest {
                 index_offset: U32::new(index_offset),
                 length: U32::new(attributes.length as u32),
                 trans_mode: U32::new(attributes.trans_mode as u32),
-                max_delay: U32::new(attributes.max_delay.as_millis() as u32),
-                cycle_time: U32::new(attributes.cycle_time.as_millis() as u32),
+                max_delay: U32::new(attributes.max_delay.as_ticks()),
+                cycle_time: U32::new(attributes.cycle_time.as_ticks()),
                 reserved: [0; 16],
             },
             res: ResultLength::new_zeroed(),
