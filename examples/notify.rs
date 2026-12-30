@@ -14,7 +14,7 @@ fn main() {
         }
     });
 
-    let interval = AdsDuration::try_from_millis(1_000).expect("one second fits in ADS ticks");
+    let interval = AdsDuration::from_millis(1_000);
     let dev = client.device(ads::AmsAddr::new([5, 62, 215, 36, 1, 1].into(), 851));
     let attrs = Attributes::new(4, TransmissionMode::ServerCycle, interval, interval);
     let h1 = dev.add_notification(0x4020, 4, &attrs).unwrap();

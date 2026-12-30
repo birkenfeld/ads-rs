@@ -1,7 +1,7 @@
 //! Time intervals used in ADS notification requests.
 
 use std::convert::TryFrom;
-use std::num::TryFromIntError;
+use std::num::{TryFromIntError};
 use std::time::Duration;
 
 const NANOS_PER_TICK: u64 = 100;
@@ -28,7 +28,7 @@ impl AdsDuration {
     /// A duration of zero ticks.
     pub const ZERO: Self = Self(0);
 
-    /// The longest representable duration, 429.4967295 seconds.
+    /// The longest representable duration, ~429.5 seconds.
     pub const MAX: Self = Self(u32::MAX);
 
     /// Create a duration from a count of 100 ns ticks.
@@ -36,9 +36,33 @@ impl AdsDuration {
         Self(ticks)
     }
 
+    /// Create a duration from whole microseconds.
+    /// Saturates if the number of microseconds exceeds the maximum representable duration.
+    pub const fn from_micros(micros: u32) -> Self {
+        Self::from_ticks(micros.saturating_mul(10))
+    }
+
+
+    /// Create a duration from whole milliseconds.
+    /// Saturates if the number of milliseconds exceeds the maximum representable duration.
+    pub const fn from_millis(millis: u32) -> Self {
+        Self::from_ticks(millis.saturating_mul(10_000))
+    }
+
+    /// Create a duration from whole seconds.
+    /// Saturates if the number of seconds exceeds the maximum representable duration.
+    pub const fn from_secs(secs: u32) -> Self {
+        Self::from_ticks(secs.saturating_mul(1_000_000))
+    }
+
     /// Return the number of 100 ns ticks.
     pub const fn as_ticks(&self) -> u32 {
         self.0
+    }
+
+    /// Return the number of whole microseconds.
+    pub const fn as_micros(&self) -> u32 {
+        self.0.saturating_div(10)
     }
 
     /// Return the total number of whole milliseconds.
@@ -59,11 +83,6 @@ impl AdsDuration {
     /// Return whether the duration is zero.
     pub const fn is_zero(&self) -> bool {
         self.0 == 0
-    }
-
-    /// Create a duration from whole milliseconds, failing above 429,496 ms.
-    pub fn try_from_millis(millis: u64) -> Result<Self, TryFromIntError> {
-        Self::try_from(Duration::from_millis(millis))
     }
 }
 

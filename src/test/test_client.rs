@@ -174,7 +174,7 @@ fn test_symbolaccess() {
 fn notification_fixture() -> (ServerOpts, crate::notif::Attributes) {
     use crate::notif::{Attributes, TransmissionMode};
 
-    let max_delay = AdsDuration::try_from_millis(1_000).unwrap();
+    let max_delay = AdsDuration::from_millis(1_000);
     let cycle_time = AdsDuration::try_from(Duration::from_micros(1_500)).unwrap();
     let attrib = Attributes::new(4, TransmissionMode::ServerOnChange, max_delay, cycle_time);
     let opts = ServerOpts { expected_notification_ticks: Some((10_000_000, 15_000)), ..Default::default() };
