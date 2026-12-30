@@ -5,12 +5,7 @@
 - **Breaking** `notif::Attributes` now takes `AdsDuration` for `max_delay` and
   `cycle_time` (#55). Single and batch requests send 100 ns ticks, matching
   [Beckhoff's ADS client](https://github.com/Beckhoff/ADS/blob/86429369ae9ab01c51ab12c551fb72a7a7caa398/AdsLib/standalone/AdsDef.h#L399-L405).
-  Earlier versions encoded 1 ms as 1. The corrected value is 10,000.
-  Remove any manual scaling used to compensate for the old behavior.
-  Use `AdsDuration::try_from(duration)` or `AdsDuration::try_from_millis(ms)`.
-  Conversion discards fractions of a tick and rejects counts above
-  `u32::MAX` (429.4967295 seconds).
-- Rust 1.63 is now required.
+- Rust 1.71 is now required.
 - Fixed-length string types in `ads::strings` are now using const generics
   instead of macro-created types.
 - Array bounds can be negative, change type in symbol info (#13).

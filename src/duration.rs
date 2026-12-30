@@ -52,7 +52,7 @@ impl AdsDuration {
     /// Create a duration from whole seconds.
     /// Saturates if the number of seconds exceeds the maximum representable duration.
     pub const fn from_secs(secs: u32) -> Self {
-        Self::from_ticks(secs.saturating_mul(1_000_000))
+        Self::from_ticks(secs.saturating_mul(10_000_000))
     }
 
     /// Return the number of 100 ns ticks.
