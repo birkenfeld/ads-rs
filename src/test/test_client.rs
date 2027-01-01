@@ -42,7 +42,9 @@ fn test_timeout() {
 fn test_wrong_invokeid() {
     run_test(ServerOpts { ignore_invokeid: true, ..Default::default() }, |device| {
         let err = device.get_info().unwrap_err();
-        assert!(matches!(err.kind(), ErrorKind::Reply(detail, Some(0)) if detail.contains("invalid invoke id")));
+        assert!(
+            matches!(err.kind(), ErrorKind::Reply(detail, Some(0)) if detail.contains("invalid invoke id"))
+        );
     })
 }
 

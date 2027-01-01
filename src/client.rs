@@ -1136,12 +1136,8 @@ impl Device<'_> {
             r_buffers.push(req.res.as_mut_bytes());
         }
 
-        let (id, reply_len) =
-            self.client
-                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
-
-        let len = check_read_length("multi-add notification", id, reply_len, read_len, rlen)?;
-        check_length("multi-add notification", id, len, rlen)?;
+        self.client
+            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
 
         for req in requests {
             if let Ok(handle) = req.handle() {
@@ -1200,12 +1196,8 @@ impl Device<'_> {
             r_buffers.push(req.res.as_mut_bytes());
         }
 
-        let (id, reply_len) =
-            self.client
-                .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
-
-        let len = check_read_length("multi-delete notification", id, reply_len, read_len, rlen)?;
-        check_length("multi-delete notification", id, len, rlen)?;
+        self.client
+            .communicate(Command::ReadWrite, self.addr, &w_buffers, &mut r_buffers)?;
 
         for req in requests {
             if req.ensure().is_ok() {
