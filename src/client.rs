@@ -1412,19 +1412,22 @@ pub struct AddNotifRequest {
 impl AddNotifRequest {
     /// Create the request with given index group, index offset and notification
     /// attributes.
-    pub fn new(index_group: u32, index_offset: u32, attributes: &notif::Attributes) -> Self {
-        Self {
+    ///
+    /// Returns `Err(Error::Overflow)` if the notification length exceeds the
+    /// 32-bit range of the ADS request.
+    pub fn new(index_group: u32, index_offset: u32, attributes: &notif::Attributes) -> Result<Self> {
+        Ok(Self {
             req: AddNotif {
                 index_group: U32::new(index_group),
                 index_offset: U32::new(index_offset),
-                length: U32::new(attributes.length as u32),
+                length: U32::new(attributes.length.try_into()?),
                 trans_mode: U32::new(attributes.trans_mode as u32),
                 max_delay: U32::new(attributes.max_delay.as_ticks()),
                 cycle_time: U32::new(attributes.cycle_time.as_ticks()),
                 reserved: [0; 16],
             },
             res: ResultLength::new_zeroed(),
-        }
+        })
     }
 
     /// Get the returned notification handle.
