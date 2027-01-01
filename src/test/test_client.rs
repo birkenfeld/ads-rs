@@ -42,7 +42,7 @@ fn test_timeout() {
 fn test_wrong_invokeid() {
     run_test(ServerOpts { ignore_invokeid: true, ..Default::default() }, |device| {
         let err = device.get_info().unwrap_err();
-        assert!(matches!(err.kind(), ErrorKind::Reply(_, Some(0))));
+        assert!(matches!(err.kind(), ErrorKind::Reply(detail, Some(0)) if detail.contains("invalid invoke id")));
     })
 }
 
@@ -76,7 +76,9 @@ fn test_readwrite() {
         let bad_group = device.read_exact(0x4021, 0, &mut buf).unwrap_err();
         let bad_offset = device.read_exact(0x4020, 98765, &mut buf).unwrap_err();
         assert!(matches!(bad_group.kind(), ErrorKind::Ads(0x702)));
+        assert!(bad_group.to_string().contains("0x702"));
         assert!(matches!(bad_offset.kind(), ErrorKind::Ads(0x703)));
+        assert!(bad_offset.to_string().contains("0x703"));
 
         device.write_value(0x4020, 7, &0xdeadbeef_u32).unwrap();
         assert!(device.read_value::<u32>(0x4020, 7).unwrap() == 0xdeadbeef);
@@ -131,18 +133,25 @@ fn test_fileaccess() {
         assert!(File::open(device, "blub", 0).is_err());
         let mut file = File::open(device, "/etc/passwd", WRITE).unwrap();
         assert!(File::open(device, "/etc/passwd", 0).is_err());
-        assert!(file.read(&mut [0; 4]).is_err());
+
+        let err = file.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
         file.write_all(b"asdf").unwrap();
         file.flush().unwrap();
         drop(file);
 
         let mut file = File::open(device, "/etc/passwd", READ).unwrap();
         assert!(file.write(&[0; 4]).is_err());
+
         let mut vec = vec![];
         file.read_to_end(&mut vec).unwrap();
         assert!(vec.len() == 888);
+
         let err = File::delete(device, "/etc/passwd", 0).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::Ads(0xffff)));
+        assert!(err.to_string().contains("0xffff"));
+
         drop(file);
 
         File::delete(device, "/etc/passwd", 0).unwrap();

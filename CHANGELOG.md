@@ -2,6 +2,8 @@
 
 ## 0.5.0 -- unreleased
 
+- **Breaking** `errors::Error` is now a struct; match on `err.kind()` (`ErrorKind`) instead of the old enum variants.
+  `ads_error()`, `Overflow`/`IoSync`, and `From<TryFromIntError>` are gone.
 - **Breaking** `Client::communicate` now returns `Result<(InvokeId, usize)>`.
   Pass the same output buffers and use the second tuple element for the reply length.
 - **Breaking** `notif::Attributes` now takes `AdsDuration` for `max_delay` and
