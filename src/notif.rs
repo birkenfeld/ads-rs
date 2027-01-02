@@ -1,11 +1,9 @@
 //! Everything to do with ADS notifications.
 
-use std::io;
-
 use byteorder::{ReadBytesExt, LE};
+use zerocopy::FromBytes;
 
-use crate::client::ADS_HEADER_SIZE;
-use crate::errors::ErrContext;
+use crate::client::{AdsHeader, ADS_HEADER_SIZE};
 use crate::{AdsDuration, Error, Result};
 
 /// A handle to the notification; this can be used to delete the notification later.
@@ -69,39 +67,43 @@ impl std::fmt::Debug for Notification {
 impl Notification {
     /// Parse a notification message from an ADS message.
     pub fn new(data: impl Into<Vec<u8>>) -> Result<Self> {
-        // Relevant data starts at byte 42 with the number of stamps.
         let data = data.into();
-        if data.len() < ADS_HEADER_SIZE + 8 {
-            // header + length + #stamps
-            return Err(Error::Io("parsing notification", io::ErrorKind::UnexpectedEof.into()));
+        let (header, mut ptr) = AdsHeader::read_from_prefix(&data)
+            .map_err(|_| Error::reply("parsing notification", "truncated AMS header", None))?;
+
+        let invoke_id = Some(header.invoke_id.get());
+        let malformed = |detail| Error::reply("parsing notification", detail, invoke_id);
+        let parse_error = |err: std::io::Error| malformed(err.to_string());
+        let declared = ptr.read_u32::<LE>().map_err(parse_error)? as usize;
+
+        if declared != ptr.len() {
+            return Err(malformed(format!("declared {declared} bytes, received {}", ptr.len())));
         }
-        let mut ptr = &data[ADS_HEADER_SIZE + 4..];
-        let nstamps = ptr.read_u32::<LE>().ctx("parsing notification")?;
+
+        let nstamps = ptr.read_u32::<LE>().map_err(parse_error)?;
+
         for _ in 0..nstamps {
-            let _timestamp = ptr.read_u64::<LE>().ctx("parsing notification")?;
-            let nsamples = ptr.read_u32::<LE>().ctx("parsing notification")?;
+            let _timestamp = ptr.read_u64::<LE>().map_err(parse_error)?;
+            let nsamples = ptr.read_u32::<LE>().map_err(parse_error)?;
 
             for _ in 0..nsamples {
-                let _handle = ptr.read_u32::<LE>().ctx("parsing notification")?;
-                let length = ptr.read_u32::<LE>().ctx("parsing notification")? as usize;
-                if ptr.len() >= length {
-                    ptr = &ptr[length..];
-                } else {
-                    return Err(Error::Io("parsing notification", io::ErrorKind::UnexpectedEof.into()));
-                }
+                let _handle = ptr.read_u32::<LE>().map_err(parse_error)?;
+                let length = ptr.read_u32::<LE>().map_err(parse_error)? as usize;
+                ptr = ptr.get(length..).ok_or_else(|| malformed("truncated sample".into()))?;
             }
         }
+
         if ptr.is_empty() {
             Ok(Self { data, nstamps })
         } else {
-            Err(Error::Io("parsing notification", io::ErrorKind::UnexpectedEof.into()))
+            Err(malformed(format!("{} trailing bytes", ptr.len())))
         }
     }
 
     /// Return an iterator over all data samples in this notification.
     pub fn samples(&self) -> SampleIter<'_> {
         SampleIter {
-            data: &self.data[46..],
+            data: &self.data[ADS_HEADER_SIZE + 8..],
             cur_timestamp: 0,
             stamps_left: self.nstamps,
             samples_left: 0,

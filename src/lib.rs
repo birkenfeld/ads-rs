@@ -57,7 +57,7 @@ pub mod symbol;
 mod test;
 pub mod udp;
 
-pub use client::{AdsState, Client, Device, Source, Timeouts};
+pub use client::{AdsState, Client, Device, InvokeId, Source, Timeouts};
 pub use duration::AdsDuration;
 pub use errors::{Error, Result};
 pub use file::File;

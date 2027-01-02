@@ -9,11 +9,12 @@ use byteorder::{ByteOrder, ReadBytesExt, WriteBytesExt, LE};
 use zerocopy::byteorder::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::errors::ErrContext;
-use crate::{AmsAddr, AmsNetId, Error, Result};
+use crate::{AmsAddr, AmsNetId, Error, InvokeId, Result};
 
 /// Magic number for the first four bytes of each UDP packet.
 pub const BECKHOFF_UDP_MAGIC: u32 = 0x_71_14_66_03;
+
+const UDP_INVOKE_ID: InvokeId = 0;
 
 /// Represents a message in the UDP protocol.
 pub struct Message {
@@ -53,7 +54,7 @@ impl Message {
     pub fn new(service: ServiceId, source: AmsAddr) -> Self {
         let header = UdpHeader {
             magic: U32::new(BECKHOFF_UDP_MAGIC),
-            invoke_id: U32::new(0),
+            invoke_id: U32::new(UDP_INVOKE_ID),
             service: U32::new(service as u32),
             src_netid: source.netid(),
             src_port: U16::new(source.port()),
@@ -76,33 +77,43 @@ impl Message {
     }
 
     fn parse_internal(data: &[u8], exp_service: u32) -> Result<Self> {
+        let header_error = |err| Error::reply("parsing UDP packet", err, None);
         let mut data_ptr = data;
-        let magic = data_ptr.read_u32::<LE>().ctx("parsing UDP packet")?;
-        let invoke_id = data_ptr.read_u32::<LE>().ctx("parsing UDP packet")?;
-        let rep_service = data_ptr.read_u32::<LE>().ctx("parsing UDP packet")?;
-        if magic != BECKHOFF_UDP_MAGIC {
-            return Err(Error::Reply("parsing UDP packet", "invalid magic", magic));
-        }
-        if invoke_id != 0 {
-            // we're only generating 0
-            return Err(Error::Reply("parsing UDP packet", "invalid invoke ID", invoke_id));
-        }
-        if rep_service != exp_service {
-            return Err(Error::Reply("parsing UDP packet", "invalid service ID", rep_service));
-        }
-        let _src = AmsAddr::read_from(&mut data_ptr).ctx("parsing UDP packet")?;
-        let nitems = data_ptr.read_u32::<LE>().ctx("parsing UDP packet")?;
+        let magic = data_ptr.read_u32::<LE>().map_err(header_error)?;
+        let invoke_id = data_ptr.read_u32::<LE>().map_err(header_error)?;
 
-        let mut items = Vec::with_capacity(nitems as usize);
-        {
-            let mut pos = 28;
-            while let Ok(tag) = data_ptr.read_u16::<LE>() {
-                let len = data_ptr.read_u16::<LE>().ctx("parsing UDP packet")? as usize;
-                items.push((tag, pos, pos + len));
-                pos += len + 4;
-                data_ptr = &data_ptr[len..];
-            }
+        let malformed = |detail| Error::reply("parsing UDP packet", detail, Some(invoke_id));
+        let parse_error = |err: std::io::Error| malformed(err.to_string());
+        let rep_service = data_ptr.read_u32::<LE>().map_err(parse_error)?;
+
+        if magic != BECKHOFF_UDP_MAGIC {
+            return Err(malformed(format!("invalid magic {magic:#x}")));
         }
+
+        if invoke_id != UDP_INVOKE_ID {
+            return Err(malformed("invalid invoke ID".into()));
+        }
+
+        if rep_service != exp_service {
+            return Err(malformed(format!("invalid service ID {rep_service:#x}")));
+        }
+
+        let _src = AmsAddr::read_from(&mut data_ptr).map_err(parse_error)?;
+        let nitems = data_ptr.read_u32::<LE>().map_err(parse_error)?;
+        let mut items = Vec::new();
+
+        for _ in 0..nitems {
+            let tag = data_ptr.read_u16::<LE>().map_err(parse_error)?;
+            let len = data_ptr.read_u16::<LE>().map_err(parse_error)? as usize;
+            let start = data.len() - data_ptr.len();
+            data_ptr = data_ptr.get(len..).ok_or_else(|| malformed(format!("truncated tag {tag}")))?;
+            items.push((tag, start, start + len));
+        }
+
+        if !data_ptr.is_empty() {
+            return Err(malformed(format!("{} trailing bytes", data_ptr.len())));
+        }
+
         Ok(Self { data: data.to_vec(), items })
     }
 
@@ -156,7 +167,7 @@ impl Message {
     /// Get the data for given tag as null-terminated string.
     pub fn get_str(&self, tag: Tag) -> Option<&str> {
         // exclude the null terminator
-        self.map_tag(tag, |b| str::from_utf8(&b[..b.len() - 1]).ok())
+        self.map_tag(tag, |b| str::from_utf8(b.strip_suffix(&[0])?).ok())
     }
 
     /// Get the data for given tag as a u32.
@@ -177,14 +188,16 @@ impl Message {
     /// Send the packet and receive a reply from the server.
     pub fn send_receive(&self, to: impl ToSocketAddrs) -> Result<Self> {
         // Send self as a request.
-        let sock = UdpSocket::bind("0.0.0.0:0").ctx("binding UDP socket")?;
-        sock.send_to(self.as_bytes(), to).ctx("sending UDP request")?;
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| Error::io("binding UDP socket", e))?;
+        sock.send_to(self.as_bytes(), to)
+            .map_err(|e| Error::io("sending UDP request", e))?;
 
         // Receive the reply.
         let mut reply = [0; 576];
         sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
-            .ctx("setting UDP timeout")?;
-        let (n, _) = sock.recv_from(&mut reply).ctx("receiving UDP reply")?;
+            .map_err(|e| Error::io("setting UDP timeout", e))?;
+
+        let (n, _) = sock.recv_from(&mut reply).map_err(|e| Error::io("receiving UDP reply", e))?;
 
         // Parse the reply.
         Self::parse_internal(&reply[..n], LE::read_u32(&self.data[8..]) | 0x8000_0000)
@@ -219,9 +232,9 @@ pub fn add_route(
     let reply = packet.send_receive(target)?;
 
     match reply.get_u32(Tag::Status) {
-        None => Err(Error::Reply("setting route", "no status in reply", 0)),
+        None => Err(Error::reply("setting route", "no status in reply", Some(UDP_INVOKE_ID))),
         Some(0) => Ok(()),
-        Some(n) => crate::errors::ads_error("setting route", n),
+        Some(n) => Err(Error::ads("setting route", n)),
     }
 }
 

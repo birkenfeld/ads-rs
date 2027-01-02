@@ -2,12 +2,16 @@
 
 ## 0.5.0 -- unreleased
 
+- **Breaking** `errors::Error` is now a struct; match on `err.kind()` (`ErrorKind`) instead of the old enum variants.
+  `ads_error()`, `Overflow`/`IoSync`, and `From<TryFromIntError>` are gone.
+- **Breaking** `Client::communicate` now returns `Result<(InvokeId, usize)>`.
+  Pass the same output buffers and use the second tuple element for the reply length.
 - **Breaking** `notif::Attributes` now takes `AdsDuration` for `max_delay` and
   `cycle_time` (#55). Single and batch requests send 100 ns ticks, matching
   [Beckhoff's ADS client](https://github.com/Beckhoff/ADS/blob/86429369ae9ab01c51ab12c551fb72a7a7caa398/AdsLib/standalone/AdsDef.h#L399-L405).
-- **Breaking** `AddNotifRequest::new` now returns `Result<Self>`, rejecting a
-  notification length above `u32::MAX` at construction time instead of silently
-  truncating it.
+- **Breaking** `AddNotifRequest::new` no longer silently truncates a
+  notification length above `u32::MAX`; validation errors are surfaced by
+  `handle()` and `add_notification_multi`.
 - Rust 1.71 is now required.
 - Fixed-length string types in `ads::strings` are now using const generics
   instead of macro-created types.

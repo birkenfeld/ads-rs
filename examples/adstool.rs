@@ -4,6 +4,7 @@ use std::convert::TryInto;
 use std::io::{stdin, stdout, Read, Write};
 use std::str::FromStr;
 
+use ads::errors::ErrorKind;
 use byteorder::{ByteOrder, WriteBytesExt, BE, LE};
 use chrono::{DateTime, Utc};
 use clap::{AppSettings, ArgGroup, Parser, Subcommand};
@@ -349,12 +350,17 @@ fn connect(
     } else {
         ads::Source::Auto
     };
+
     let client = ads::Client::new(tcp_addr, ads::Timeouts::none(), source)?;
+
     if autoroute {
-        if let Err(ads::Error::Io(..)) = client.device(amsaddr).get_info() {
+        let info = client.device(amsaddr).get_info();
+
+        if info.is_err_and(|err| matches!(err.kind(), ErrorKind::Io(_))) {
             println!("Device info failed, trying to set a route...");
             let ip = client.source().netid().0;
             let ip = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+
             ads::udp::add_route(
                 (target.host.as_str(), ads::UDP_PORT),
                 client.source().netid(),
@@ -364,9 +370,11 @@ fn connect(
                 None,
                 true,
             )?;
+
             return connect(target, false, defport);
         }
     }
+
     Ok((client, amsaddr))
 }
 
@@ -392,8 +400,9 @@ fn main_inner(args: Args) -> Result<(), Error> {
             println!("{:-20} {:-22} {:-18} Flags", "Name", "NetID", "Host/IP");
             for subindex in 0.. {
                 match dev.read(ads::index::ROUTE_LIST, subindex, &mut routeinfo) {
-                    Err(ads::Error::Ads(_, _, 0x716)) => break,
+                    Err(err) if matches!(err.kind(), ErrorKind::Ads(0x716)) => break,
                     Err(other) => return Err(Error::Lib(other)),
+
                     Ok(n) if n >= 48 => {
                         let netid = ads::AmsNetId::from_slice(&routeinfo[..6]).unwrap();
                         let flags = LE::read_u32(&routeinfo[8..]);

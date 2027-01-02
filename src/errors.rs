@@ -1,59 +1,144 @@
 //! Defines ADS error types.
 
+use std::{error::Error as StdError, fmt, io, result::Result as StdResult, sync::Arc};
+
+use crate::InvokeId;
+
 /// Result alias for `ads::Error`.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = StdResult<T, Error>;
 
-/// A collection of different errors that can happen with ADS requests.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// An IO error occurred.
-    #[error("{0}: {1}")]
-    Io(&'static str, std::io::Error),
-
-    /// The ADS server responded with an error code.
-    #[error("{0}: {1} ({2:#x})")]
-    Ads(&'static str, &'static str, u32),
-
-    /// An unexpected or inconsistent reply was received.
-    #[error("{0}: {1} ({2})")]
-    Reply(&'static str, &'static str, u32),
-
-    /// A value exceeds the allowed 32 bits for ADS.
-    #[error("data length or duration exceeds 32 bits")]
-    Overflow(#[from] std::num::TryFromIntError),
-
-    /// Error occurred during IO synchronization
-    #[error("failed during synchronization of an Ads request/response: {0} ({1})")]
-    IoSync(&'static str, &'static str, u32),
-
-    /// An unspecified catch-all error
-    #[error("an error occured: {0}")]
-    Other(&'static str),
+/// An ADS failure with context about the operation that failed.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{context}: {kind}")]
+pub struct Error {
+    context: String,
+    #[source]
+    kind: ErrorKind,
 }
 
-impl Clone for Error {
-    fn clone(&self) -> Self {
-        use Error::*;
-        match self {
-            Io(ctx, e) => Io(ctx, std::io::Error::from(e.kind())),
-            Ads(ctx, e, i) => Ads(ctx, e, *i),
-            Reply(ctx, e, i) => Reply(ctx, e, *i),
-            Overflow(e) => Overflow(*e),
-            IoSync(ctx, e, i) => IoSync(ctx, e, *i),
-            Other(ctx) => Other(ctx),
-        }
+impl Error {
+    /// Inspect the failure independently of its operation context.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.kind
+    }
+
+    pub(crate) fn new(context: impl ToString, kind: ErrorKind) -> Self {
+        Self { kind, context: context.to_string() }
+    }
+
+    pub(crate) fn io(context: impl ToString, err: io::Error) -> Self {
+        let source = IoError(Arc::new(err));
+        Self::new(context, ErrorKind::Io(source))
+    }
+
+    pub(crate) fn ads(context: impl ToString, code: u32) -> Self {
+        Self::new(context, ErrorKind::Ads(code))
+    }
+
+    pub(crate) fn reply(context: impl ToString, more: impl ToString, invoke_id: Option<InvokeId>) -> Self {
+        Self::new(context, ErrorKind::Reply(more.to_string(), invoke_id))
+    }
+
+    pub(crate) fn internal(context: impl ToString, error: impl ToString) -> Self {
+        Self::new(context, ErrorKind::Internal(error.to_string()))
+    }
+
+    pub(crate) fn other(context: impl ToString, detail: impl Into<String>) -> Self {
+        Self::new(context, ErrorKind::Other(detail.into()))
     }
 }
 
-pub(crate) trait ErrContext {
-    type Success;
-    fn ctx(self, context: &'static str) -> Result<Self::Success>;
+/// An I/O failure shared by all requests affected by the same connection error.
+#[derive(Debug, Clone)]
+pub struct IoError(Arc<io::Error>);
+
+impl AsRef<io::Error> for IoError {
+    fn as_ref(&self) -> &io::Error {
+        &self.0
+    }
 }
 
-impl<T> ErrContext for std::result::Result<T, std::io::Error> {
-    type Success = T;
-    fn ctx(self, context: &'static str) -> Result<Self::Success> {
-        self.map_err(|e| Error::Io(context, e))
+impl fmt::Display for IoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for IoError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.as_ref())
+    }
+}
+
+/// A collection of different errors that can happen with ADS requests.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ErrorKind {
+    /// An IO error occurred.
+    #[error("an I/O error occurred: {0}")]
+    Io(#[source] IoError),
+
+    /// The ADS server responded with an error code.
+    #[error("ADS server returned an error: {msg} (error code: {0:#x})", msg = ads_error_str(*_0))]
+    Ads(u32),
+
+    /// An unexpected or malformed reply. Invoke ID is provided when available.
+    #[error(
+        "processed a malformed packet: {0}{suffix}",
+        suffix = .1.map(|id| format!(" (invoke ID: {id})")).unwrap_or_default()
+    )]
+    Reply(String, Option<InvokeId>),
+
+    /// An operation that should always succeed for the layout or types used by the client failed.
+    #[error("internal error: {0}")]
+    Internal(String),
+
+    /// A failure outside the named categories. This includes request lengths
+    /// that exceed the field width, a resolver that returns no addresses,
+    /// and pending requests interrupted by channel closure or client shutdown.
+    ///
+    /// The string is diagnostic text and may change between releases.
+    #[error("{0}")]
+    Other(String),
+}
+
+fn ads_error_str(code: u32) -> &'static str {
+    match ADS_ERRORS.binary_search_by_key(&code, |(code, _)| *code) {
+        Ok(idx) => ADS_ERRORS[idx].1,
+        Err(_) => "<unknown error code>",
+    }
+}
+
+pub(crate) trait ExpectOk {
+    type Output;
+
+    fn expect_ok(self, context: impl ToString) -> Result<Self::Output>;
+}
+
+impl<T, E: fmt::Debug> ExpectOk for StdResult<T, E> {
+    type Output = T;
+
+    fn expect_ok(self, context: impl ToString) -> Result<T> {
+        self.map_err(|e| {
+            let err_str = format!("encountered an unexpected error: {e:?}");
+            Error::internal(context, err_str)
+        })
+    }
+}
+
+pub(crate) trait ExpectSome {
+    type Output;
+
+    fn expect_some(self, context: impl ToString, err_str: impl ToString) -> Result<Self::Output>;
+}
+
+impl<T> ExpectSome for Option<T> {
+    type Output = T;
+
+    fn expect_some(self, context: impl ToString, err_str: impl ToString) -> Result<T> {
+        self.ok_or_else(|| {
+            let err_str = format!("encountered an unexpected empty value: '{}'", err_str.to_string());
+            Error::internal(context, err_str)
+        })
     }
 }
 
@@ -195,11 +280,3 @@ pub const ADS_ERRORS: &[(u32, &str)] = &[
     (0x1019, "Missing function in Intel VT-x"),
     (0x101A, "Activation of Intel VT-x failed"),
 ];
-
-/// Return an `Error` corresponding to the given ADS result code.
-pub fn ads_error<T>(action: &'static str, err: u32) -> Result<T> {
-    match ADS_ERRORS.binary_search_by_key(&err, |e| e.0) {
-        Ok(idx) => Err(Error::Ads(action, ADS_ERRORS[idx].1, err)),
-        Err(_) => Err(Error::Ads(action, "Unknown error code", err)),
-    }
-}
