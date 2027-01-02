@@ -223,8 +223,8 @@ fn test_multi_notification() {
     let (opts, attrib) = notification_fixture();
     run_test(opts, |device| {
         let mut reqs = [
-            AddNotifRequest::new(0x4020, 7, &attrib),
-            AddNotifRequest::new(0x6789, 0, &attrib),
+            AddNotifRequest::new(0x4020, 7, &attrib).unwrap(),
+            AddNotifRequest::new(0x6789, 0, &attrib).unwrap(),
         ];
 
         device.add_notification_multi(&mut reqs).unwrap();
