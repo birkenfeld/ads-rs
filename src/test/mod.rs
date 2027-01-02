@@ -57,6 +57,7 @@ pub struct ServerOpts {
     pub no_reply: bool,
     pub garbage_header: bool,
     pub bad_notif: bool,
+    pub expected_notification_ticks: Option<(u32, u32)>,
     pub ignore_invokeid: bool,
 }
 
@@ -115,9 +116,9 @@ impl Server {
                 3 => self.do_write(&data),
                 4 => self.do_read_state(&data),
                 5 => self.do_write_control(&data),
-                6 => self.do_add_notif(&data),
+                6 => self.do_add_notif(&data, &opts),
                 7 => self.do_del_notif(&data),
-                9 => self.do_read_write(&data),
+                9 => self.do_read_write(&data, &opts),
                 _ => (vec![], 0x701),
             };
 
@@ -279,7 +280,7 @@ impl Server {
         (0u32.to_le_bytes().into(), 0)
     }
 
-    fn do_read_write(&mut self, data: &[u8]) -> (Vec<u8>, u32) {
+    fn do_read_write(&mut self, data: &[u8], opts: &ServerOpts) -> (Vec<u8>, u32) {
         if data.len() < size_of::<IndexLengthRW>() {
             return (vec![], 0x706);
         }
@@ -327,7 +328,7 @@ impl Server {
                     let mut subdata = data[16 + i * 16..][..16].to_vec();
                     subdata.extend(&data[woff..][..wlen]);
                     woff += wlen;
-                    let (d, e) = self.do_read_write(&subdata);
+                    let (d, e) = self.do_read_write(&subdata, opts);
                     mdata.write_u32::<LE>(e).unwrap();
                     if d.len() > 8 {
                         mdata.write_u32::<LE>(d.len() as u32 - 8).unwrap();
@@ -343,7 +344,7 @@ impl Server {
             index::SUMUP_ADDDEVNOTE => {
                 out.write_u32::<LE>(8 * off).unwrap();
                 for i in 0..off as usize {
-                    let (d, e) = self.do_add_notif(&data[16 + i * 40..][..40]);
+                    let (d, e) = self.do_add_notif(&data[16 + i * 40..][..40], opts);
                     out.write_u32::<LE>(e).unwrap();
                     if d.len() > 4 {
                         out.extend(&d[4..]);
@@ -422,11 +423,17 @@ impl Server {
         (out, 0)
     }
 
-    fn do_add_notif(&mut self, data: &[u8]) -> (Vec<u8>, u32) {
+    fn do_add_notif(&mut self, data: &[u8], opts: &ServerOpts) -> (Vec<u8>, u32) {
         if data.len() != size_of::<AddNotif>() {
             return (vec![], 0x706);
         }
         let request = AddNotif::read_from_bytes(data).unwrap();
+
+        if let Some(expected) = opts.expected_notification_ticks {
+            let ticks = (request.max_delay.get(), request.cycle_time.get());
+            assert_eq!(ticks, expected);
+        }
+
         let off = request.index_offset.get() as usize;
         let len = request.length.get() as usize;
 

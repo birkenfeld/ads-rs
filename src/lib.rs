@@ -44,6 +44,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod client;
+mod duration;
 pub mod errors;
 pub mod file;
 pub mod index;
@@ -57,6 +58,7 @@ mod test;
 pub mod udp;
 
 pub use client::{AdsState, Client, Device, Source, Timeouts};
+pub use duration::AdsDuration;
 pub use errors::{Error, Result};
 pub use file::File;
 pub use netid::{AmsAddr, AmsNetId, AmsPort};

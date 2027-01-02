@@ -1,13 +1,12 @@
 //! Everything to do with ADS notifications.
 
 use std::io;
-use std::time::Duration;
 
 use byteorder::{ReadBytesExt, LE};
 
 use crate::client::ADS_HEADER_SIZE;
 use crate::errors::ErrContext;
-use crate::{Error, Result};
+use crate::{AdsDuration, Error, Result};
 
 /// A handle to the notification; this can be used to delete the notification later.
 pub type Handle = u32;
@@ -19,15 +18,15 @@ pub struct Attributes {
     /// When notification messages should be transmitted.
     pub trans_mode: TransmissionMode,
     /// The maximum delay between change and transmission.
-    pub max_delay: Duration,
+    pub max_delay: AdsDuration,
     /// The cycle time for checking for changes.
-    pub cycle_time: Duration,
+    pub cycle_time: AdsDuration,
 }
 
 impl Attributes {
     /// Return new notification attributes.
     pub fn new(
-        length: usize, trans_mode: TransmissionMode, max_delay: Duration, cycle_time: Duration,
+        length: usize, trans_mode: TransmissionMode, max_delay: AdsDuration, cycle_time: AdsDuration,
     ) -> Self {
         Self { length, trans_mode, max_delay, cycle_time }
     }

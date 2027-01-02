@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::test::{config_test_server, ServerOpts};
-use crate::{AmsAddr, AmsNetId, Client, Device, Error, Source, Timeouts};
+use crate::{AdsDuration, AmsAddr, AmsNetId, Client, Device, Error, Source, Timeouts};
 
 fn run_test(opts: ServerOpts, f: impl Fn(Device)) {
     let timeouts = if let Some(tmo) = opts.timeout { Timeouts::new(tmo) } else { Timeouts::none() };
@@ -171,19 +171,25 @@ fn test_symbolaccess() {
     })
 }
 
+fn notification_fixture() -> (ServerOpts, crate::notif::Attributes) {
+    use crate::notif::{Attributes, TransmissionMode};
+
+    let max_delay = AdsDuration::from_millis(1_000);
+    let cycle_time = AdsDuration::try_from(Duration::from_micros(1_500)).unwrap();
+    let attrib = Attributes::new(4, TransmissionMode::ServerOnChange, max_delay, cycle_time);
+    let opts = ServerOpts { expected_notification_ticks: Some((10_000_000, 15_000)), ..Default::default() };
+
+    (opts, attrib)
+}
+
 #[test]
 fn test_notification() {
     use crate::notif::*;
-    use std::time::Duration;
-    run_test(ServerOpts::default(), |device| {
+
+    let (opts, attrib) = notification_fixture();
+    run_test(opts, |device| {
         let chan = device.client.get_notification_channel();
 
-        let attrib = Attributes::new(
-            4,
-            TransmissionMode::ServerOnChange,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
         device.write(0x4020, 0, &[4, 4, 1, 1]).unwrap();
         let handle = device.add_notification(0x4020, 0, &attrib).unwrap();
         device.write(0x4020, 0, &[8, 8, 1, 1]).unwrap();
@@ -201,6 +207,7 @@ fn test_notification() {
             samples.next().unwrap(),
             Sample { handle, timestamp: 0x9988776655443322, data: &[4, 4, 1, 1] }
         );
+
         assert_eq!(samples.next(), None);
         assert_eq!(
             second.samples().next().unwrap(),
@@ -212,19 +219,14 @@ fn test_notification() {
 #[test]
 fn test_multi_notification() {
     use crate::client::*;
-    use crate::notif::*;
-    use std::time::Duration;
-    run_test(ServerOpts::default(), |device| {
-        let attrib = Attributes::new(
-            4,
-            TransmissionMode::ServerOnChange,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
+
+    let (opts, attrib) = notification_fixture();
+    run_test(opts, |device| {
         let mut reqs = [
             AddNotifRequest::new(0x4020, 7, &attrib),
             AddNotifRequest::new(0x6789, 0, &attrib),
         ];
+
         device.add_notification_multi(&mut reqs).unwrap();
         let handle = reqs[0].handle().unwrap();
         assert!(reqs[1].handle().is_err());
@@ -239,16 +241,13 @@ fn test_multi_notification() {
 #[test]
 fn test_bad_notification() {
     use crate::notif::*;
-    use std::time::Duration;
+
     run_test(ServerOpts { bad_notif: true, ..Default::default() }, |device| {
         let chan = device.client.get_notification_channel();
 
-        let attrib = Attributes::new(
-            4,
-            TransmissionMode::ServerOnChange,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
+        let attrib =
+            Attributes::new(4, TransmissionMode::ServerOnChange, AdsDuration::ZERO, AdsDuration::ZERO);
+
         let _ = device.add_notification(0x4020, 0, &attrib).unwrap();
         device.write(0x4020, 0, &[8, 8, 1, 1]).unwrap();
 

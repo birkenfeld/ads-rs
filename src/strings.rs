@@ -1,5 +1,15 @@
 //! Const-generic string types for representing fixed-length strings.
 
+use std::{
+    char::{decode_utf16, DecodeUtf16Error, REPLACEMENT_CHARACTER},
+    cmp::PartialEq,
+    convert::{From, TryFrom},
+    default::Default,
+    fmt::{Debug, Formatter},
+    result::Result,
+    str::{from_utf8, FromStr, Utf8Error},
+    vec::Vec,
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 /// Represents a fixed-length byte string.
@@ -44,31 +54,31 @@ impl<const LEN: usize> String<LEN> {
 
 // standard traits
 
-impl<const LEN: usize> std::default::Default for String<LEN> {
+impl<const LEN: usize> Default for String<LEN> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const LEN: usize> std::fmt::Debug for String<LEN> {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&std::string::String::from_utf8_lossy(self.as_bytes()), fmt)
+impl<const LEN: usize> Debug for String<LEN> {
+    fn fmt(&self, fmt: &mut Formatter) -> std::fmt::Result {
+        Debug::fmt(&std::string::String::from_utf8_lossy(self.as_bytes()), fmt)
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq for String<LEN> {
+impl<const LEN: usize> PartialEq for String<LEN> {
     fn eq(&self, other: &Self) -> bool {
         self.as_bytes() == other.as_bytes()
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq<&[u8]> for String<LEN> {
+impl<const LEN: usize> PartialEq<&[u8]> for String<LEN> {
     fn eq(&self, other: &&[u8]) -> bool {
         self.as_bytes() == *other
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq<&str> for String<LEN> {
+impl<const LEN: usize> PartialEq<&str> for String<LEN> {
     fn eq(&self, other: &&str) -> bool {
         self.as_bytes() == other.as_bytes()
     }
@@ -76,13 +86,13 @@ impl<const LEN: usize> std::cmp::PartialEq<&str> for String<LEN> {
 
 // conversion with [u8; N]
 
-impl<const LEN: usize> std::convert::From<[u8; LEN]> for String<LEN> {
+impl<const LEN: usize> From<[u8; LEN]> for String<LEN> {
     fn from(arr: [u8; LEN]) -> Self {
         Self(arr, 0)
     }
 }
 
-impl<const LEN: usize> std::convert::From<String<LEN>> for [u8; LEN] {
+impl<const LEN: usize> From<String<LEN>> for [u8; LEN] {
     fn from(bstr: String<LEN>) -> Self {
         bstr.0
     }
@@ -90,9 +100,9 @@ impl<const LEN: usize> std::convert::From<String<LEN>> for [u8; LEN] {
 
 // conversion with bytes
 
-impl<const LEN: usize> std::convert::TryFrom<&'_ [u8]> for String<LEN> {
+impl<const LEN: usize> TryFrom<&'_ [u8]> for String<LEN> {
     type Error = ();
-    fn try_from(arr: &[u8]) -> std::result::Result<Self, ()> {
+    fn try_from(arr: &[u8]) -> Result<Self, ()> {
         if arr.len() > LEN {
             return Err(());
         }
@@ -102,7 +112,7 @@ impl<const LEN: usize> std::convert::TryFrom<&'_ [u8]> for String<LEN> {
     }
 }
 
-impl<const LEN: usize> std::convert::From<String<LEN>> for std::vec::Vec<u8> {
+impl<const LEN: usize> From<String<LEN>> for Vec<u8> {
     fn from(bstr: String<LEN>) -> Self {
         bstr.as_bytes().to_vec()
     }
@@ -110,17 +120,24 @@ impl<const LEN: usize> std::convert::From<String<LEN>> for std::vec::Vec<u8> {
 
 // conversion with strings
 
-impl<const LEN: usize> std::convert::TryFrom<&'_ str> for String<LEN> {
+impl<const LEN: usize> TryFrom<&'_ str> for String<LEN> {
     type Error = ();
-    fn try_from(s: &str) -> std::result::Result<Self, ()> {
+    fn try_from(s: &str) -> Result<Self, ()> {
         Self::try_from(s.as_bytes())
     }
 }
 
-impl<const LEN: usize> std::convert::TryFrom<String<LEN>> for std::string::String {
-    type Error = std::str::Utf8Error;
-    fn try_from(bstr: String<LEN>) -> std::result::Result<Self, Self::Error> {
-        std::str::from_utf8(bstr.as_bytes()).map(Into::into)
+impl<const LEN: usize> FromStr for String<LEN> {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        Self::try_from(s)
+    }
+}
+
+impl<const LEN: usize> TryFrom<String<LEN>> for std::string::String {
+    type Error = Utf8Error;
+    fn try_from(bstr: String<LEN>) -> Result<Self, Self::Error> {
+        from_utf8(bstr.as_bytes()).map(Into::into)
     }
 }
 
@@ -168,35 +185,34 @@ impl<const LEN: usize> WString<LEN> {
     }
 }
 
-impl<const LEN: usize> std::default::Default for WString<LEN> {
+impl<const LEN: usize> Default for WString<LEN> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const LEN: usize> std::fmt::Debug for WString<LEN> {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let fmted: std::string::String =
-            std::char::decode_utf16(self.0.iter().cloned().take_while(|&b| b != 0))
-                .map(|ch| ch.unwrap_or(std::char::REPLACEMENT_CHARACTER))
-                .collect();
-        std::fmt::Debug::fmt(&fmted, fmt)
+impl<const LEN: usize> Debug for WString<LEN> {
+    fn fmt(&self, fmt: &mut Formatter) -> std::fmt::Result {
+        let fmted: std::string::String = decode_utf16(self.0.iter().cloned().take_while(|&b| b != 0))
+            .map(|ch| ch.unwrap_or(REPLACEMENT_CHARACTER))
+            .collect();
+        Debug::fmt(&fmted, fmt)
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq for WString<LEN> {
+impl<const LEN: usize> PartialEq for WString<LEN> {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq<&[u16]> for WString<LEN> {
+impl<const LEN: usize> PartialEq<&[u16]> for WString<LEN> {
     fn eq(&self, other: &&[u16]) -> bool {
         self.as_slice() == *other
     }
 }
 
-impl<const LEN: usize> std::cmp::PartialEq<&str> for WString<LEN> {
+impl<const LEN: usize> PartialEq<&str> for WString<LEN> {
     fn eq(&self, other: &&str) -> bool {
         self.as_slice().iter().cloned().eq(other.encode_utf16())
     }
@@ -204,13 +220,13 @@ impl<const LEN: usize> std::cmp::PartialEq<&str> for WString<LEN> {
 
 // conversion with [u16; N]
 
-impl<const LEN: usize> std::convert::From<[u16; LEN]> for WString<LEN> {
+impl<const LEN: usize> From<[u16; LEN]> for WString<LEN> {
     fn from(arr: [u16; LEN]) -> Self {
         Self(arr, 0)
     }
 }
 
-impl<const LEN: usize> std::convert::From<WString<LEN>> for [u16; LEN] {
+impl<const LEN: usize> From<WString<LEN>> for [u16; LEN] {
     fn from(wstr: WString<LEN>) -> Self {
         wstr.0
     }
@@ -218,9 +234,9 @@ impl<const LEN: usize> std::convert::From<WString<LEN>> for [u16; LEN] {
 
 // conversion with [u16]
 
-impl<const LEN: usize> std::convert::TryFrom<&'_ [u16]> for WString<LEN> {
+impl<const LEN: usize> TryFrom<&'_ [u16]> for WString<LEN> {
     type Error = ();
-    fn try_from(arr: &[u16]) -> std::result::Result<Self, ()> {
+    fn try_from(arr: &[u16]) -> Result<Self, ()> {
         if arr.len() > LEN {
             return Err(());
         }
@@ -230,7 +246,7 @@ impl<const LEN: usize> std::convert::TryFrom<&'_ [u16]> for WString<LEN> {
     }
 }
 
-impl<const LEN: usize> std::convert::From<WString<LEN>> for std::vec::Vec<u16> {
+impl<const LEN: usize> From<WString<LEN>> for Vec<u16> {
     fn from(wstr: WString<LEN>) -> Self {
         wstr.as_slice().to_vec()
     }
@@ -238,9 +254,9 @@ impl<const LEN: usize> std::convert::From<WString<LEN>> for std::vec::Vec<u16> {
 
 // conversion with strings
 
-impl<const LEN: usize> std::convert::TryFrom<&'_ str> for WString<LEN> {
+impl<const LEN: usize> TryFrom<&'_ str> for WString<LEN> {
     type Error = ();
-    fn try_from(s: &str) -> std::result::Result<Self, ()> {
+    fn try_from(s: &str) -> Result<Self, ()> {
         let mut wstr = Self::new();
         for (i, unit) in s.encode_utf16().enumerate() {
             if i >= wstr.0.len() {
@@ -252,10 +268,17 @@ impl<const LEN: usize> std::convert::TryFrom<&'_ str> for WString<LEN> {
     }
 }
 
-impl<const LEN: usize> std::convert::TryFrom<WString<LEN>> for std::string::String {
-    type Error = std::char::DecodeUtf16Error;
-    fn try_from(wstr: WString<LEN>) -> std::result::Result<Self, Self::Error> {
-        std::char::decode_utf16(wstr.0.iter().cloned().take_while(|&b| b != 0)).collect()
+impl<const LEN: usize> FromStr for WString<LEN> {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        Self::try_from(s)
+    }
+}
+
+impl<const LEN: usize> TryFrom<WString<LEN>> for std::string::String {
+    type Error = DecodeUtf16Error;
+    fn try_from(wstr: WString<LEN>) -> Result<Self, Self::Error> {
+        decode_utf16(wstr.0.iter().cloned().take_while(|&b| b != 0)).collect()
     }
 }
 
@@ -263,7 +286,7 @@ impl<const LEN: usize> std::convert::TryFrom<WString<LEN>> for std::string::Stri
 
 // SAFETY: the layout of WString consists of only u16 elements; no padding is inserted
 // between them.
-unsafe impl<const LEN: usize> zerocopy::IntoBytes for WString<LEN> {
+unsafe impl<const LEN: usize> IntoBytes for WString<LEN> {
     fn only_derive_is_allowed_to_implement_this_trait() {}
 }
 
